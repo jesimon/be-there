@@ -79,7 +79,8 @@ export function getConfig() {
 // seconds. The wait goes back to one second only when a connection has proved
 // itself: the server said something on it, or it stayed open for 5 seconds.
 // So a server that lets the page in and closes again at once is not asked
-// every second for ever.
+// every second for ever. A tablet that wakes up tries once straight away;
+// that try does not shorten the wait either.
 //
 // `deps` lets test/connect.test.js run this without a browser.
 export const RETRY = Object.freeze({ first: 1000, longest: 15_000, proven: 5000 });
@@ -164,12 +165,13 @@ export function connect({ role, token, onMessage, onState, onRejected, deps = {}
   };
   open();
   // A tablet that slept may hold a dead connection: when it wakes, reconnect
-  // at once instead of waiting for the next retry. A page that was turned
-  // away stays as it is.
+  // at once instead of waiting for the next retry. (Only that one try is
+  // brought forward: how long to wait after it is left as it was, until a
+  // connection has proved itself.) A page that was turned away stays as it is.
   page.addEventListener('visibilitychange', () => {
     if (stopped || page.visibilityState !== 'visible') return;
     // 2 and 3: closing, and closed.
-    if (!current || current.over || current.socket.readyState >= 2) { delay = RETRY.first; open(); }
+    if (!current || current.over || current.socket.readyState >= 2) open();
   });
   return {
     send: (msg) => { if (current && !current.over && current.socket.readyState === 1) current.socket.send(JSON.stringify(msg)); },

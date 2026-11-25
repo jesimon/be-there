@@ -17,8 +17,11 @@
 // And links the server refuses, in browsers whose WebSocket close codes are
 // taken away, as the host's network takes them away from real ones: each page
 // must say that its link no longer works, and must not knock again.
-// It takes about three minutes, part of it waiting for a visit that is meant
-// not to connect.
+// And a visit whose network dies in the middle and comes back (the relay on
+// this machine is cut off and put back): the home screen must say, calmly,
+// that the picture has stopped, and take the words away when it moves again.
+// It takes about three and a half minutes, part of it waiting for a visit
+// that is meant not to connect.
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';

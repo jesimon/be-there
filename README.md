@@ -76,7 +76,7 @@ The server tells the page in a message, `rejected`, just before it closes the co
 
 A page forgets a link that no longer works. The home screen that was opened elsewhere keeps its link, so that reloading it works.
 
-A connection that drops for any other reason is tried again after 1, 2, 4, 8 and then every 15 seconds. The wait goes back to one second only once a connection has worked: the server said something on it, or it stayed open for 5 seconds. When a tablet wakes up, it tries at once.
+A connection that drops for any other reason is tried again after 1, 2, 4, 8 and then every 15 seconds. The wait goes back to one second only once a connection has worked: the server said something on it, or it stayed open for 5 seconds. When a tablet wakes up, it tries once straight away.
 
 ### The two addresses
 
@@ -109,10 +109,11 @@ npm start            # http://localhost:3000, then open /setup
 npm test             # rules, storage, photos, the relay, the new address, captions, refused links
                      # and the server's visit flow
 npm run e2e          # real visits between two Chromium browsers with fake cameras, directly and
-                     # through a relay on this machine, a visitor's photo added, changed and
-                     # removed, links the server refuses (in browsers that are not told why a
-                     # connection closed), captions of a recording of speech, and pages moving
-                     # to the new address (needs Playwright; takes about three minutes)
+                     # through a relay on this machine (cut off and put back in the middle of
+                     # a visit), a visitor's photo added, changed and removed, links the server
+                     # refuses (in browsers that are not told why a connection closed), captions
+                     # of a recording of speech, and pages moving to the new address (needs
+                     # Playwright; takes about three and a half minutes)
 npm run captions:fetch   # fetch the captions files (about 51 MB with the sample) and check them
 ```
 

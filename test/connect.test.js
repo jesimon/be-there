@@ -311,13 +311,38 @@ test('when the tablet wakes, a closed connection is tried at once', async () => 
   assert.equal(p.sockets.length, asleep + 1);
   assert.equal(p.socket.madeAt, p.clock.now);
   // …and the wait it gave up does not start another connection beside it.
-  p.socket.opens();
   await p.clock.advance(60_000);
   assert.equal(p.sockets.length, asleep + 1);
-  // Waking counts as a fresh start: one second, then two.
+  // Waking brings one try forward and proves nothing: if that try fails
+  // too, the wait is still 15 seconds, not one.
   p.socket.drops(1006);
-  await p.clock.advance(1000);
+  await p.clock.advance(RETRY.longest - 1);
+  assert.equal(p.sockets.length, asleep + 1);
+  await p.clock.advance(1);
   assert.equal(p.sockets.length, asleep + 2);
+  // A page that keeps being woken while the server lets it in and closes at
+  // once makes one try for each waking, and never falls back to once a second.
+  const woken = page({ server: (socket) => { socket.opens(); socket.drops(1005); } });
+  await woken.clock.advance(60_000);
+  const before = woken.sockets.length;
+  for (let i = 0; i < 3; i += 1) { woken.becomes('hidden'); woken.becomes('visible'); await woken.clock.advance(0); }
+  assert.equal(woken.sockets.length, before + 3);
+  await woken.clock.advance(RETRY.longest - 1);
+  assert.equal(woken.sockets.length, before + 3, 'and then waits the full 15 seconds again');
+  await woken.clock.advance(1);
+  assert.equal(woken.sockets.length, before + 4);
+  // When the try that waking brought forward works, the wait is one second again.
+  const q = page({ role: 'home' });
+  for (let i = 0; i < 6; i += 1) { q.socket.drops(1006); await q.clock.advance(RETRY.longest); }
+  q.socket.drops(1006);
+  q.becomes('hidden');
+  q.becomes('visible');
+  q.socket.opens();
+  q.socket.says({ type: 'state', home: {} });
+  const count = q.sockets.length;
+  q.socket.drops(1006);
+  await q.clock.advance(RETRY.first);
+  assert.equal(q.sockets.length, count + 1);
 });
 
 test('a connection still closing when the tablet wakes is left behind, and nothing it does afterwards counts', async () => {
