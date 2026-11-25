@@ -130,22 +130,42 @@ function showNote(text) {
 //
 // Whether the server has captions is asked when the screen opens (and, while
 // the server is still getting them ready, again by the clock): never because
-// a visit starts.
+// a visit starts. The scripts captions run from are fetched then too, ahead
+// of any visit, so that no visit has to ask for them as it begins.
 let captionsKit = null;       // captions.js, once we know captions can run here
 let captionsCodeAt = '/js';
+let captionsFetchedAt = '';   // where the scripts were last fetched from, ahead of any visit
 let captions = null;          // the captions of the visit in progress, while they are on
 let captionView = { state: 'off', lines: [] };
 let captionLineTimer = null;
-const CAPTION_CHECKS = { every: 2 * 60_000, most: 30 };
+const CAPTION_CHECKS = { every: 2 * 60_000, most: 30, fetches: 3 };
+
+// Fetches the captions scripts now, so the browser holds them before anyone
+// visits. Once for each address the server names for them; if that fails, a
+// few more times, by the clock alone. It starts nothing.
+function fetchCaptionsScripts(kit, codeAt, tries = 0) {
+  // Their ordinary address is checked with the server every time it is
+  // used: fetching from there ahead of time would gain nothing.
+  if (!codeAt.startsWith('/captions-code/')) return;
+  // The first try for an address is made once. A later try is given up if
+  // the server has named another address meanwhile.
+  if (tries ? codeAt !== captionsFetchedAt : codeAt === captionsFetchedAt) return;
+  captionsFetchedAt = codeAt;
+  Promise.resolve(kit.warmCaptionsCode?.(codeAt)).then((ok) => {
+    if (ok === false && tries < CAPTION_CHECKS.fetches) setTimeout(() => fetchCaptionsScripts(kit, codeAt, tries + 1), CAPTION_CHECKS.every);
+  }).catch(() => {});
+}
 
 function learnCaptions(tries = 0) {
   const again = () => { if (tries < CAPTION_CHECKS.most) setTimeout(() => learnCaptions(tries + 1), CAPTION_CHECKS.every); };
   (tries ? api('/api/config') : getConfig()).then(async (config) => {
     if (config?.captions === 'off') return;
-    if (config?.captions !== 'ready') return again();
     const kit = await import('./captions.js');
     if (!kit.captionsSupported()) return;
-    captionsCodeAt = kit.captionsCodeAt(config.captionsCode);
+    const codeAt = kit.captionsCodeAt(config?.captionsCode);
+    fetchCaptionsScripts(kit, codeAt);
+    if (config?.captions !== 'ready') return again();
+    captionsCodeAt = codeAt;
     captionsKit = kit;
     offerCaptions();
   }).catch(again);

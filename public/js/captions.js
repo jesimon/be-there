@@ -22,6 +22,9 @@ export const CAPTION_TIMES = Object.freeze({
 
 const WORKER = 'captions-worker.js';
 const WORKLET = 'pcm-worklet.js';
+// The three scripts captions run from: the worker, the rules it reads, and
+// the listener.
+const SCRIPTS = Object.freeze([WORKER, 'caption-text.js', WORKLET]);
 
 // ----- Can this browser do it, and does the person want it -----
 
@@ -59,6 +62,32 @@ export function rememberCaptions(on, storage) {
 // for nothing. Without it, their ordinary address.
 export function captionsCodeAt(code) {
   return typeof code === 'string' && /^[a-f0-9]{16,64}$/.test(code) ? `/captions-code/${code}` : '/js';
+}
+
+// Fetches the scripts captions run from, so that the browser already holds
+// them when a visit starts. The home screen calls this when it opens, never
+// because of a visit. Without it, the first captioned visit after those
+// scripts have changed would fetch them as it began, and the host, which can
+// see what is asked for and when, would see a visit begin. Under the address
+// the server names for them they never change, and a browser keeps them.
+// (At their ordinary address they are checked with the server every time,
+// so there is nothing to be gained by fetching them early.)
+// It starts nothing: no worker, no model, no listening.
+// Gives true once all three are here. Never rejects.
+export async function warmCaptionsCode(codeAt, deps = {}) {
+  if (typeof codeAt !== 'string' || !codeAt.startsWith('/captions-code/')) return false;
+  const ask = deps.fetch || ((address) => fetch(address));
+  try {
+    const got = await Promise.all(SCRIPTS.map(async (name) => {
+      const response = await ask(`${codeAt}/${name}`);
+      // Read to the end: a browser keeps only what has arrived whole.
+      await response.arrayBuffer();
+      return response.ok;
+    }));
+    return got.every(Boolean);
+  } catch {
+    return false;
+  }
 }
 
 // ----- The words on the screen -----

@@ -81,6 +81,10 @@ export function createApp({
     autoFetch = false,
     files: captionsFiles = CAPTIONS_FILES,
     version: captionsVersion = CAPTIONS_VERSION,
+    // The folder the three captions scripts are read from. Always our own
+    // public/js; a test may hand in a copy with a change in it, to stand for
+    // the scripts changing from one deploy to the next.
+    code: captionsCodeDir = path.join(here, 'public', 'js'),
     ...captionsFetching
   } = {},
 } = {}) {
@@ -156,7 +160,7 @@ export function createApp({
   // browser keeps them, and a captioned visit asks for nothing. A page that
   // is still open from before an update asks under the old name: it gets
   // today's scripts, not to be kept.
-  const captionsCode = captionsCodeFrom(path.join(here, 'public', 'js'));
+  const captionsCode = captionsCodeFrom(captionsCodeDir);
   app.get('/captions-code/:id/:name', (req, res) => {
     const bytes = req.path.endsWith('/') ? null : captionsCode.files.get(req.params.name);
     if (!bytes) return res.status(404).type('text/plain').send('Not found');

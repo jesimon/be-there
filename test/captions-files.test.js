@@ -654,6 +654,23 @@ test('server: the scripts captions run from, under an address that names their c
   }
   // The worker asks for its helper beside itself, so both come under the same name.
   assert.match(fs.readFileSync(path.join(repository, 'public', 'js', 'captions-worker.js'), 'utf8'), /from '\.\/caption-text\.js';/);
+
+  // A test may start a server on a changed copy of the three scripts, to
+  // stand for a deploy that changes them: it names them differently, serves
+  // the copy under the new name, and no longer keeps the old name.
+  fs.appendFileSync(path.join(copy, 'captions-worker.js'), '\n// A later version of this file.\n');
+  const later = await serverWith(t, { dir: path.join(folder(t), 'none'), code: copy, ...LIST });
+  const changed = (await later.config()).captionsCode;
+  assert.match(changed, /^[0-9a-f]{32}$/);
+  assert.notEqual(changed, code.id);
+  assert.equal(changed, captionsCodeFrom(copy).id);
+  const worker = await raw(later, `/captions-code/${changed}/captions-worker.js`);
+  assert.ok(worker.bytes.equals(fs.readFileSync(path.join(copy, 'captions-worker.js'))));
+  assert.equal(worker.headers['cache-control'], 'public, max-age=31536000, immutable');
+  assert.equal((await raw(later, `/captions-code/${code.id}/captions-worker.js`)).headers['cache-control'], 'no-store', 'the earlier name: today’s script, not to be kept');
+  // The real server always reads its own public/js: nothing in the environment can point it elsewhere.
+  assert.match(fs.readFileSync(path.join(repository, 'server.js'), 'utf8'), /code: captionsCodeDir = path\.join\(here, 'public', 'js'\),/);
+  assert.doesNotMatch(fs.readFileSync(path.join(repository, 'server.js'), 'utf8'), /env\.CAPTIONS_CODE|CAPTIONS_CODE_DIR/);
 });
 
 test('server: nothing about the captions files is logged, whatever is asked for', async (t) => {

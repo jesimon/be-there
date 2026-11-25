@@ -129,10 +129,16 @@ if (captionsHere) {
 // server, so that no browser here asks anyone outside for anything.
 const env = { ICE_SERVERS: JSON.stringify([{ urls: `stun:127.0.0.1:${turnPort}` }]) };
 const store = createStore(':memory:');
-const srv = await startServer({ port: 0, store, setupPassword: '', env, relay, captions: captionsHere ? { dir: captionsDir } : { off: true } });
-// Every request that reaches this server, from any page, in the order it came.
+// (Stopped and started again once, further down, to stand for a deploy.)
+let srv = await startServer({ port: 0, store, setupPassword: '', env, relay, captions: captionsHere ? { dir: captionsDir } : { off: true } });
+// Every request that reaches this server, from any page, in the order it
+// came, with the address as it was asked for.
 const reached = [];
-srv.server.on('request', (req) => reached.push(`${req.method} ${req.url}`));
+const noteRequests = (server) => server.server.on('request', (req) => reached.push(`${req.method} ${req.originalUrl || req.url}`));
+noteRequests(srv);
+// The three scripts captions run from, and the address the server gives them.
+const CAPTIONS_SCRIPTS = ['caption-text.js', 'captions-worker.js', 'pcm-worklet.js'];
+const captionsCodeNow = async () => (await (await fetch(`${srv.url}/api/config`)).json()).captionsCode;
 const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required', ...(speech ? [`--use-file-for-fake-audio-capture=${speech}`] : [])] });
 const step = (s) => console.log(`- ${s}`);
 const until = async (check, what, ms = 10_000) => {
@@ -429,6 +435,7 @@ try {
   step('Mary said yes');
 
   // Sarah knocks; Mary answers.
+  const beforeFirstKnock = reached.length;
   await visit.click('#visit');
   await home.waitForSelector('#knock:not([hidden])');
   assert.match(await home.textContent('#knock-title'), /Sarah is here to see you/);
@@ -453,10 +460,15 @@ try {
   await Promise.all([hasVideo(home), hasVideo(visit)]);
   assert.match(await home.textContent('#with-you-text'), /Sarah is with you/);
   // Captions are there to be switched on (when this server has them), and
-  // off until Mary does: nothing is listening, and nothing has been fetched.
-  // (The page's own captions script is loaded when the screen opens; what
-  // counts here is the worker, the listener, and the model's files.)
-  const captionsAsked = () => homeRequests.filter((r) => /captions-(files|code)\/|captions-worker|pcm-worklet/.test(r.url)).map((r) => r.url);
+  // off until Mary does: nothing is listening, and no part of the model has
+  // been fetched. (The page's own captions script is loaded when the screen
+  // opens, and so are the three small scripts captions run from: fetched
+  // then, ahead of any visit, so that no visit has to ask for them as it
+  // begins. What counts here is that nothing was started, and that nothing
+  // was asked for because of this visit.)
+  const captionsAsked = () => homeRequests.filter((r) => /captions-(files|code)\/|captions-worker|pcm-worklet/.test(r.url)).map((r) => new URL(r.url).pathname).sort();
+  const firstCode = await captionsCodeNow();
+  const fetchedAhead = (code) => (captionsHere ? CAPTIONS_SCRIPTS.map((name) => `/captions-code/${code}/${name}`) : []);
   assert.equal(await home.isVisible('#captions-toggle'), captionsHere);
   if (captionsHere) {
     assert.equal(await home.textContent('#captions-toggle'), 'Captions off');
@@ -464,7 +476,10 @@ try {
   }
   assert.equal(await home.isVisible('#captions'), false);
   assert.equal(home.workers().length, 0);
-  assert.deepEqual(captionsAsked(), []);
+  assert.deepEqual(captionsAsked(), fetchedAhead(firstCode), 'the three scripts, once each, and nothing of the model');
+  // They reached the server when the screen opened: all of them before the first knock.
+  assert.deepEqual(reached.slice(0, beforeFirstKnock).filter((request) => request.includes('/captions-code/')).sort(), fetchedAhead(firstCode).map((pathname) => `GET ${pathname}`));
+  assert.deepEqual(reached.slice(beforeFirstKnock).filter((request) => /captions-(code|files)\//.test(request)), [], 'nothing about captions was asked for because of the visit');
   // Beside the name, during the visit: the same photo, small.
   const inVisit = await waitForFace(home, '#with-you-photo');
   assert.equal(inVisit.src, onCard.src);
@@ -893,9 +908,11 @@ try {
   if (!captionsHere) {
     step('captions: SKIPPED (run npm run captions:fetch)');
   } else {
-    // So far the switch was never touched: the home screen has fetched nothing
-    // for captions and remembers nothing about them.
-    assert.deepEqual(captionsAsked(), [], 'with the switch off, the home screen fetched nothing for captions');
+    // So far the switch was never touched: all the home screen has fetched
+    // for captions is the three scripts, when it opened, and it remembers
+    // nothing about them.
+    assert.deepEqual(captionsAsked(), fetchedAhead(firstCode), 'with the switch off, through all those visits, the home screen fetched nothing of the model, and the scripts once');
+    assert.deepEqual(reached.filter((request) => request.includes('/captions-files/')), [], 'and no screen has asked for any of the model');
     assert.equal(await home.evaluate(() => localStorage.getItem('bethere.captions')), null);
     assert.match(await org.innerText('#content'), /Captions \(trial\): check a device at \/captions-check/);
     assert.equal(await org.getAttribute('a[href="/captions-check"]', 'href'), '/captions-check');
@@ -993,6 +1010,11 @@ try {
     for (const frame of framesSent) assert.equal(carries(frame), undefined, 'a message to the server carries caption words');
     const requestsSent = homeRequests.slice(first.requests);
     assert.ok(requestsSent.length >= 12, 'the captions files were fetched in this visit');
+    // What reached the server for captions in this very first captioned
+    // visit was the model's files and nothing else: the scripts were here
+    // already.
+    const firstReached = reached.slice(first.reached).filter((request) => request.includes('captions'));
+    assert.ok(firstReached.length >= 9 && firstReached.every((request) => request.startsWith(`GET /captions-files/${CAPTIONS_VERSION}/`)), firstReached.join(', '));
     for (const request of requestsSent) {
       // Only fetching: the scripts and the model, from this server, with nothing sent along.
       assert.equal(request.method, 'GET', request.url);
@@ -1206,6 +1228,57 @@ try {
     // (A photo it already holds in memory is shown from a "blob:" address of its own.)
     assert.deepEqual(homeRequests.filter((request) => !request.url.startsWith(`${srv.url}/`) && !request.url.startsWith(`blob:${srv.url}/`)).map((request) => request.url), []);
     step('captions: a page that closes while they get ready does not start them by itself next time; a visit that ends in the ordinary way keeps the choice');
+
+    // ----- The first captioned visit after the captions scripts changed -----
+    // When a deploy changes any of the three scripts, the server gives them
+    // a new address, which no tablet has yet. If the tablet fetched them as
+    // its next captioned visit began, the host would see that visit begin.
+    // So the home screen fetches them when it opens. Here the server is
+    // stopped and started again at the same address with a changed copy of
+    // the scripts (a deploy), and the tablet's page is loaded afresh (as
+    // when someone reloads it, or the tablet restarts). The tablet still has
+    // the model's files from before.
+    const changedScripts = path.join(scratch, 'captions-scripts-changed');
+    fs.mkdirSync(changedScripts);
+    for (const name of CAPTIONS_SCRIPTS) fs.copyFileSync(fileURLToPath(new URL(`../public/js/${name}`, import.meta.url)), path.join(changedScripts, name));
+    fs.appendFileSync(path.join(changedScripts, 'captions-worker.js'), '\n// A later version of this file.\n');
+    const port = Number(new URL(srv.url).port);
+    // Sarah's phone stays as it is, and finds the server again by itself.
+    const sarahIsBack = new Promise((resolve) => {
+      visit2.on('websocket', (socket) => socket.on('framereceived', (frame) => { if (String(frame.payload).includes('"status"')) resolve(); }));
+    });
+    await srv.close();
+    srv = await startServer({ port, store, setupPassword: '', env, relay, captions: { dir: captionsDir, code: changedScripts } });
+    noteRequests(srv);
+    const laterCode = await captionsCodeNow();
+    assert.notEqual(laterCode, firstCode, 'the changed scripts have a new address');
+    const deployed = reached.length;
+    await home.reload();
+    await home.click('#start');
+    await home.waitForSelector('.person');
+    // The screen has only just opened, and already has them.
+    await until(() => fetchedAhead(laterCode).every((pathname) => reached.slice(deployed).includes(`GET ${pathname}`)), 'the changed scripts to be fetched when the screen opened');
+    assert.equal(reached.slice(deployed).filter((request) => request.includes('/captions-code/')).length, 3, 'each once');
+    assert.deepEqual(reached.slice(deployed).filter((request) => request.includes('/captions-files/')), [], 'and nothing of the model was asked for');
+    assert.equal(home.workers().length, 0, 'nothing was started');
+    assert.equal(await home.evaluate(() => localStorage.getItem('bethere.captions')), 'on');
+    // Once Sarah's phone is connected again and both pages have settled,
+    // the visit begins.
+    await sarahIsBack;
+    await home.waitForTimeout(500);
+    const afterDeploy = { reached: reached.length, frames: homeFrames.length };
+    await startVisit(visit2);
+    await home.waitForSelector('#call:not([hidden])');
+    await toggleSays('Captions on', 'true');
+    await Promise.all([hasVideo(home), hasVideo(visit2)]);
+    await wordsOn(home, 'country');
+    assert.match(home.workers()[0].url(), new RegExp(`/captions-code/${laterCode}/captions-worker\\.js$`), 'captions are running from the changed scripts');
+    assert.deepEqual(reached.slice(afterDeploy.reached).filter((request) => request !== 'GET /api/organize'), [], 'the first captioned visit after the scripts changed asks the server for nothing');
+    for (const frame of homeFrames.slice(afterDeploy.frames)) assert.equal(carries(frame), undefined);
+    await home.click('#end');
+    await visit2.waitForSelector('#lobby:not([hidden])');
+    await until(() => home.workers().length === 0, 'the captions worker to be ended');
+    step('captions: after a deploy that changed their scripts, the home screen fetched the three when it opened, and the first captioned visit asked the server for nothing');
 
     // ----- The captions check page -----
     // What a family opens on the tablet before relying on captions. Here on

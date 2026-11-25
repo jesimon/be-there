@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   CAPTION_TIMES, CAPTIONS_KEY, captionsSupported, captionsRemembered, rememberCaptions, captionsCodeAt, captionWords, showCaptions,
-  openCaptionsWorker, startCaptions,
+  openCaptionsWorker, startCaptions, warmCaptionsCode,
 } from '../public/js/captions.js';
 
 const read = (file) => fs.readFileSync(new URL(`../public/${file}`, import.meta.url), 'utf8');
@@ -605,6 +605,38 @@ test('where the scripts are: the address the server names, or the ordinary one',
   for (const odd of [undefined, null, '', 'v1', '../js', '0123456789abcdef/../../x', 'ABCDEF0123456789ABCDEF0123456789', 'https://evil.example/x', 42, {}, '0123456789abcde']) assert.equal(captionsCodeAt(odd), '/js', String(odd));
 });
 
+test('the scripts captions run from are fetched ahead of any visit: those three, whole, and nothing is started', async () => {
+  const codeAt = captionsCodeAt('0123456789abcdef0123456789abcdef');
+  const asked = [];
+  let wholly = 0;
+  const fetch = async (...args) => { asked.push(args); return { ok: true, arrayBuffer: async () => { wholly += 1; return new ArrayBuffer(8); } }; };
+  assert.equal(await warmCaptionsCode(codeAt, { fetch }), true);
+  // Each by its address alone: a plain GET with nothing sent along.
+  assert.deepEqual(asked.sort(), [[`${codeAt}/caption-text.js`], [`${codeAt}/captions-worker.js`], [`${codeAt}/pcm-worklet.js`]]);
+  assert.equal(wholly, 3, 'each is read to the end, so that the browser keeps it');
+  // They are the very addresses a visit's captions then load from.
+  const p = await page({ codeAt });
+  assert.equal(p.worker.url, asked[1][0]);
+  assert.deepEqual(p.audioContext.modules, [asked[2][0]]);
+
+  // One that is not there, or a fetch that fails: "not all here", and no error.
+  assert.equal(await warmCaptionsCode(codeAt, { fetch: async (address) => ({ ok: !address.endsWith('pcm-worklet.js'), arrayBuffer: async () => new ArrayBuffer(0) }) }), false);
+  assert.equal(await warmCaptionsCode(codeAt, { fetch: async () => { throw new Error('offline'); } }), false);
+  assert.equal(await warmCaptionsCode(codeAt, { fetch: async () => ({ ok: true, arrayBuffer: async () => { throw new Error('cut off'); } }) }), false);
+  // Only under the address the server names for them. Anywhere else, nothing is asked for.
+  for (const elsewhere of ['/js', '', '/captions-files/v1', 'https://elsewhere.example/captions-code/x', '//elsewhere.example/captions-code/x', undefined, null, 42]) {
+    let fetched = 0;
+    assert.equal(await warmCaptionsCode(elsewhere, { fetch: async () => { fetched += 1; return { ok: true, arrayBuffer: async () => new ArrayBuffer(0) }; } }), false, String(elsewhere));
+    assert.equal(fetched, 0, String(elsewhere));
+  }
+  // It fetches, and that is all: no worker, no model, no listening, nothing kept by the page.
+  const source = read('js/captions.js');
+  const body = source.slice(source.indexOf('export async function warmCaptionsCode('), source.indexOf('// ----- The words on the screen -----'));
+  assert.ok(body.length > 300);
+  assert.doesNotMatch(body, /Worker|worker|AudioContext|audioWorklet|addModule|startCaptions|openCaptionsWorker|localStorage|caches|postMessage|method|body/);
+  assert.match(source, /const SCRIPTS = Object\.freeze\(\[WORKER, 'caption-text\.js', WORKLET\]\);/);
+});
+
 // ---------------------------------------------------------------------------
 // The words on the screen
 // ---------------------------------------------------------------------------
@@ -685,6 +717,9 @@ const ALLOWED = {
   'js/captions.js': [
     "try { return (storage || localStorage).getItem(CAPTIONS_KEY) === 'on'; } catch { return false; }",
     "try { (storage || localStorage).setItem(CAPTIONS_KEY, on ? 'on' : 'off'); } catch { /* not remembered: they can switch it on again */ }",
+    // Fetching the three scripts ahead of any visit (warmCaptionsCode): a
+    // plain GET of each, by its address alone. Nothing is sent with it.
+    'const ask = deps.fetch || ((address) => fetch(address));',
     "worker.postMessage({ type: 'load' });",
     'send(message, transfer) { if (!over && worker) worker.postMessage(message, transfer || []); },',
     "try { if (tap) { tap.port.onmessage = null; tap.port.postMessage('stop'); tap.port.close?.(); } } catch { /* already gone */ }",
@@ -750,6 +785,10 @@ test('caption text is never sent or stored: what each allowed line carries', () 
   assert.doesNotMatch(worker, /https?:\/\/|jsdelivr|huggingface|webgpu|asyncify/i, 'no other site is named anywhere in the worker');
   // No Web Speech anywhere near captions: it is broken on iPads, and speaking aloud can mute a visit.
   for (const file of [...Object.keys(ALLOWED), 'js/home.js', 'home.html', 'captions-check.html']) assert.doesNotMatch(read(file), /SpeechRecognition|speechSynthesis|SpeechSynthesisUtterance/, file);
+  // The page's one fetch asks for the three scripts by their addresses, and has no way to carry anything else.
+  assert.match(pageSide, /const ask = deps\.fetch \|\| \(\(address\) => fetch\(address\)\);\n[\s\S]{0,200}const response = await ask\(`\$\{codeAt\}\/\$\{name\}`\);/);
+  assert.equal(pageSide.match(/\bask\(/g).length, 1, 'used once: for a script’s address');
+  assert.equal(pageSide.match(/fetch\(/g).length, 1);
   // The page sends its worker sound and requests, never words: the only messages it posts.
   assert.deepEqual(pageSide.match(/\{ type: '[a-z]+'/g), ["{ type: 'module'", "{ type: 'load'", "{ type: 'audio'"], 'the kind of worker, then the two messages');
   // The numbers kept for the check page are numbers.
@@ -775,7 +814,17 @@ test('the home screen: captions are switched by the person at home, asked about 
   assert.match(home, /\n {2}learnCaptions\(\);\n {2}\/\/ Keep the screen awake/);
   const duringVisits = home.slice(home.indexOf('// ----- Someone knocks -----'), home.indexOf('// ----- Messages from the server -----'));
   assert.ok(duringVisits.length > 1000);
-  assert.doesNotMatch(duringVisits, /learnCaptions|getConfig|api\(|fetch\(|import\(/, 'nothing between a knock and the end of a visit asks the server about captions');
+  assert.doesNotMatch(duringVisits, /learnCaptions|fetchCaptionsScripts|warmCaptionsCode|getConfig|api\(|fetch\(|import\(/, 'nothing between a knock and the end of a visit asks the server about captions');
+  // The scripts captions run from are fetched when the screen opens, straight
+  // after the server's answer, before captions are even known to be ready,
+  // and again only for an address not fetched yet, or by the clock after a
+  // failure: never because of a knock or a visit.
+  assert.equal(home.match(/fetchCaptionsScripts\(/g).length, 3, 'defined, called once from learnCaptions, and once by its own timer');
+  assert.match(home, /const codeAt = kit\.captionsCodeAt\(config\?\.captionsCode\);\n\s+fetchCaptionsScripts\(kit, codeAt\);\n\s+if \(config\?\.captions !== 'ready'\) return again\(\);/);
+  assert.match(home, /if \(tries \? codeAt !== captionsFetchedAt : codeAt === captionsFetchedAt\) return;\n\s+captionsFetchedAt = codeAt;/);
+  assert.equal(home.match(/warmCaptionsCode/g).length, 1);
+  const fetching = home.slice(home.indexOf('function fetchCaptionsScripts('), home.indexOf('function learnCaptions('));
+  assert.doesNotMatch(fetching, /startCaptions|captionsOn|offerCaptions|captionsKit\b|Worker/, 'fetching them starts nothing');
   // Only a tap by the person at home changes what they chose…
   assert.match(home, /\$\('#captions-toggle'\)\.addEventListener\('click', \(\) => \{\n\s+if \(!captionsKit\) return;\n\s+const on = !captions;\n\s+captionsKit\.rememberCaptions\(on\);/);
   // …and captions start by themselves only when "on" is what is remembered: off until then.
