@@ -468,6 +468,12 @@ try {
   }, null, { timeout: 20_000 });
   await Promise.all([hasVideo(home), hasVideo(visit)]);
   assert.match(await home.textContent('#with-you-text'), /Sarah is with you/);
+  // From the knock to the picture, neither page asked the server for
+  // anything (the organizer's page, open beside them, looks every 15
+  // seconds). This is the first visit of both pages since they were opened:
+  // what a visit needs, each fetched when it opened. A request at this
+  // moment would show the host when a visit began.
+  assert.deepEqual(reached.slice(beforeFirstKnock).filter((request) => request !== 'GET /api/organize'), [], 'a visit begins without a request to the server');
   // Captions are there to be switched on (when this server has them), and
   // off until Mary does: nothing is listening, and no part of the model has
   // been fetched. (The page's own captions script is loaded when the screen
@@ -1019,10 +1025,11 @@ try {
     for (const frame of framesSent) assert.equal(carries(frame), undefined, 'a message to the server carries caption words');
     const requestsSent = homeRequests.slice(first.requests);
     assert.ok(requestsSent.length >= 12, 'the captions files were fetched in this visit');
-    // What reached the server for captions in this very first captioned
-    // visit was the model's files and nothing else: the scripts were here
-    // already.
-    const firstReached = reached.slice(first.reached).filter((request) => request.includes('captions'));
+    // What reached the server in this very first captioned visit was the
+    // model's files and nothing else: the scripts were here already, and
+    // Sarah's page (opened a moment ago, and in its first visit) asked for
+    // nothing.
+    const firstReached = reached.slice(first.reached).filter((request) => request !== 'GET /api/organize');
     assert.ok(firstReached.length >= 9 && firstReached.every((request) => request.startsWith(`GET /captions-files/${CAPTIONS_VERSION}/`)), firstReached.join(', '));
     for (const request of requestsSent) {
       // Only fetching: the scripts and the model, from this server, with nothing sent along.

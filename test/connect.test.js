@@ -373,6 +373,38 @@ test('close() ends it for good: nothing is tried again, and nothing more is sent
   assert.equal(q.clock.waiting, 0);
 });
 
+test('a page asks the server for its settings once, when it opens: never as a visit begins', async () => {
+  // getConfig() asks once and keeps the answer; peer.js takes it from there
+  // when a visit starts. So a page that has called it when it opened asks
+  // for nothing at the moment of a visit (the host can see what is asked
+  // for and when: a request then would be a record of the visit).
+  const asked = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (address) => { asked.push(address); return { ok: true, json: async () => ({ iceServers: [{ urls: 'stun:stun.example.org:3478' }], dropInNoticeSeconds: 8 }) }; };
+  try {
+    const first = await common.getConfig();
+    assert.deepEqual(asked, ['/api/config']);
+    for (let i = 0; i < 3; i += 1) assert.equal(await common.getConfig(), first, 'the same answer, kept');
+    assert.deepEqual(asked, ['/api/config'], 'asked once for the life of the page');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  const read = (file) => fs.readFileSync(new URL(`../public/js/${file}`, import.meta.url), 'utf8');
+  // The visitor's page asks when it starts, before it connects…
+  assert.match(read('visit.js'), /\n {2}getConfig\(\);\n {2}link = connect\(\{\n {4}role: 'visitor',/);
+  // …the home screen when it opens (it asks about captions with the same question)…
+  const home = read('home.js');
+  assert.match(home, /\(tries \? api\('\/api\/config'\) : getConfig\(\)\)\.then\(/);
+  assert.match(home, /\n {2}learnCaptions\(\);\n/);
+  // …and the video link takes the answer that is already there.
+  assert.match(read('peer.js'), /export function startCall\(\{ [^{}]*\bconfig = getConfig\(\), deps = \{\} \}\) \{/);
+  for (const [file, from, to] of [['visit.js', 'async function knock() {', 'function onMessage(msg) {'], ['home.js', '// ----- Someone knocks -----', '// ----- Messages from the server -----']]) {
+    const duringVisits = read(file).slice(read(file).indexOf(from), read(file).indexOf(to));
+    assert.ok(duringVisits.length > 1000, file);
+    assert.doesNotMatch(duringVisits, /getConfig|api\(|fetch\(|import\(/, `${file}: nothing between a knock and the end of a visit asks the server for anything`);
+  }
+});
+
 test('common.js still gives every page what it gave before', () => {
   // Pages that are already open, and any script a browser kept from before,
   // import these by name: none may go.

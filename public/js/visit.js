@@ -1,6 +1,6 @@
 // The visitor's page: see whether you can visit, then knock (or come straight
 // in, if the person at home allows it).
-import { $, rememberedToken, forgetToken, connect, getCamera, stopStream } from './common.js';
+import { $, rememberedToken, forgetToken, connect, getCamera, stopStream, getConfig } from './common.js';
 import { startCall as startPeer } from './peer.js';
 import { goToNewAddress, linkAccepted } from './moved.js';
 
@@ -191,6 +191,11 @@ function start() {
     $('#visit').hidden = true;
     return;
   }
+  // What a visit needs to know from the server is asked for now, when the
+  // page opens, and kept. Asked for as the first visit began, the request
+  // would show the host, which can see what is asked for and when, the
+  // moment someone was let in.
+  getConfig();
   link = connect({
     role: 'visitor',
     token,

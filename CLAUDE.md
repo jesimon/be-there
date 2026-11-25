@@ -10,6 +10,7 @@ Be There is a Gladspring venture (founders: Jeremy and Suzanne Simon; private): 
 - Drop-in always gives the home screen notice (`DROP_IN_NOTICE_SECONDS`) that can be refused.
 - During every visit the home screen shows the visitor's name and a red light, with a one-tap "End visit".
 - Nothing is recorded or logged about visits. No analytics. Visitors never see who else visits.
+- A visit asks our server for nothing over HTTP as it begins or ends. The host can log request paths and times, so a request at the moment of a knock or an answer would be a log of visits. Each page fetches what a visit needs when it opens: its settings (`getConfig()`, called in `start()` of `visit.js` and by `learnCaptions()` in `home.js`; `peer.js` then uses the kept answer), photos, and the captions scripts. The e2e asserts that the first visit of two freshly opened pages reaches the server with no request.
 - The rules live in `lib/rules.js` (pure, tested) and are enforced on the server, not only in the browser.
 
 ## The relay (never weaken this either)

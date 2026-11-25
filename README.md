@@ -60,6 +60,8 @@ During a visit the home screen can show, in very large letters, what the visitor
 
 Each link carries a long random secret after the `#`, which browsers never send to servers. Only a SHA-256 hash of each secret is stored. Removing a visitor, or making a new home screen or organizer link, makes the old link stop working at once. Every page is `noindex` and sends no referrer.
 
+A visit asks the server for no page, file or setting as it begins or ends. What the two pages need for one (their settings, visitors' photos, the scripts for captions) they fetch when they are opened, and the knock and the answer travel over the connection each page already holds. The host can see which addresses are asked for and when: it sees pages being opened, not visits beginning.
+
 ### When a link stops working
 
 A page whose link the server refuses says so, and stops asking:
