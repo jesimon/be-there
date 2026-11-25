@@ -136,6 +136,15 @@ let srv = await startServer({ port: 0, store, setupPassword: '', env, relay, cap
 const reached = [];
 const noteRequests = (server) => server.server.on('request', (req) => reached.push(`${req.method} ${req.originalUrl || req.url}`));
 noteRequests(srv);
+// Stops a server while browsers still have pages open on it (the deploy
+// further down). A browser opens connections ahead of need, and Node waits
+// for ever for one that was opened and never used: so, until the server has
+// stopped, every connection it still holds is closed for it.
+const stopWhileInUse = async (server) => {
+  const stopped = server.close();
+  const nudge = setInterval(() => server.server.closeAllConnections(), 100);
+  try { await stopped; } finally { clearInterval(nudge); }
+};
 // The three scripts captions run from, and the address the server gives them.
 const CAPTIONS_SCRIPTS = ['caption-text.js', 'captions-worker.js', 'pcm-worklet.js'];
 const captionsCodeNow = async () => (await (await fetch(`${srv.url}/api/config`)).json()).captionsCode;
@@ -1247,7 +1256,7 @@ try {
     const sarahIsBack = new Promise((resolve) => {
       visit2.on('websocket', (socket) => socket.on('framereceived', (frame) => { if (String(frame.payload).includes('"status"')) resolve(); }));
     });
-    await srv.close();
+    await stopWhileInUse(srv);
     srv = await startServer({ port, store, setupPassword: '', env, relay, captions: { dir: captionsDir, code: changedScripts } });
     noteRequests(srv);
     const laterCode = await captionsCodeNow();
