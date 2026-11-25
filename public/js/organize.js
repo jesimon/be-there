@@ -1,6 +1,6 @@
 // The organizer page: for the family member who set things up.
 import { $, el, api, initials, tokenFromLink, copyText } from './common.js';
-import { goToNewAddress, newAddress } from './moved.js';
+import { goToNewAddress, newAddress, linkOrigin } from './moved.js';
 import { squarePhoto, getPhotoUrl, cachedPhotoUrl, keepOnlyPhotos, photoFetcher, createFaces } from './photo.js';
 
 let token = tokenFromLink();
@@ -8,8 +8,9 @@ let home = null;
 // The last answer about the home screen and the relay, so the list can be
 // drawn again between two checks with the server.
 let seen = { online: false, relay: 'off' };
-// Where the links made here point: at the new address once there is one,
-// whichever address this page was opened at.
+// Where the links made here point: the address this page is at. (Opened at
+// the old address it moves to the new one first; if the new address did not
+// answer, it stayed, and its links are for the address that does.)
 let linkBase = location.origin;
 
 const call = (path, opts = {}) => api(path, { token, ...opts });
@@ -251,15 +252,15 @@ async function start() {
     if (res) return true;
     return err.status === 401 || err.status === 404 ? false : null;
   });
+  linkBase = await linkOrigin();
   const movedTo = await newAddress();
-  if (movedTo) {
-    linkBase = movedTo;
-    // The home screen is the one page that does not move by itself: say how
-    // the family can move it.
-    if ($('#moved-note')) {
-      $('#moved-host').textContent = new URL(movedTo).host;
-      $('#moved-note').hidden = false;
-    }
+  // The home screen is the one page that does not move by itself: say how
+  // the family can move it. Only where a link made here would take it to the
+  // new address: not on a page that stayed behind because that address did
+  // not answer.
+  if (movedTo && linkBase === movedTo && $('#moved-note')) {
+    $('#moved-host').textContent = new URL(movedTo).host;
+    $('#moved-note').hidden = false;
   }
   if (!token) $('#error').textContent = 'This page needs your organizer link.';
   else {

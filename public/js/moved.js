@@ -49,6 +49,7 @@ export function createMover(deps = {}) {
   const later = (fn, ms) => (deps.setTimeout || globalThis.setTimeout)(fn, ms);
   const cancel = (id) => (deps.clearTimeout || globalThis.clearTimeout)(id);
   let asked = null;
+  let answered = false;     // this page has seen the new address answer
 
   async function readNewAddress() {
     const here = get('location');
@@ -153,14 +154,27 @@ export function createMover(deps = {}) {
         if (answer === false) return 'refused';
         if (answer !== true) return undefined;
       }
-      if (!(await doorOpens(there))) return undefined;
+      answered = await doorOpens(there);
+      if (!answered) return undefined;
       here.replace(`${there}${here.pathname}${here.search}${token ? `#${encodeURIComponent(token)}` : ''}`);
       await new Promise(() => {});
     } catch { /* the new address is not ready: stay here */ }
     return undefined;
   }
 
-  return { goToNewAddress, newAddress, linkAccepted };
+  // Where the links made on this page (invitations, home screen and
+  // organizer links) should point. The new address, when the page is at it or
+  // has just seen it answer. Otherwise the address the page is at: a link is
+  // shown once, and one made for an address that does not answer would not
+  // open until it did, while the first address works for ever. A device that
+  // opens such a link moves to the new address by itself later on.
+  async function linkOrigin() {
+    const here = get('location');
+    const there = await newAddress();
+    return there && (there === here.origin || answered) ? there : here.origin;
+  }
+
+  return { goToNewAddress, newAddress, linkAccepted, linkOrigin };
 }
 
 // The one for this page.
@@ -169,3 +183,4 @@ const mine = () => (page ||= createMover());
 export const goToNewAddress = (kind, token, accepted) => mine().goToNewAddress(kind, token, accepted);
 export const newAddress = () => mine().newAddress();
 export const linkAccepted = (path, token) => mine().linkAccepted(path, token);
+export const linkOrigin = () => mine().linkOrigin();

@@ -162,7 +162,7 @@ test('the home screen never moves by itself', async () => {
   // The three that do move wait for the answer before they start anything.
   assert.match(read('js/visit.js'), /^goToNewAddress\('visit', token, \(\) => linkAccepted\('\/api\/visit', token\)\)\.then\(\(stayed\) => \(stayed === 'refused' \? refused\(\) : start\(\)\)\);$/m);
   assert.match(read('js/organize.js'), /^  await goToNewAddress\('organize', token, async \(\) => \{$/m);
-  assert.match(read('js/setup.js'), /^const linksAt = goToNewAddress\('setup'\)\.then\(newAddress\)/m);
+  assert.match(read('js/setup.js'), /^const linksAt = goToNewAddress\('setup'\)\.then\(linkOrigin\);$/m);
   assert.match(read('js/setup.js'), /const linkBase = await linksAt;\s+const res = await api\('\/api\/homes'/, 'no home is created before the page knows where it is staying');
 });
 
@@ -414,17 +414,80 @@ test('only a plain address is ever followed', async () => {
   assert.deepEqual(local.went, [`http://127.0.0.1:3000/visit#${TOKEN}`]);
 });
 
-test('newAddress gives link builders the new address, asking the server once', async () => {
+test('newAddress names the new address, asking the server once', async () => {
   const p = page({ door: 'error' });
   assert.equal(await p.run('organize', TOKEN), 'stayed');
-  // The page stayed, but links made on it point at the new address all the same.
   assert.equal(await p.mover.newAddress(), NEW);
   assert.equal(await p.mover.newAddress(), NEW);
+  assert.equal(await p.mover.linkOrigin(), OLD);
   assert.deepEqual(p.fetched.map(([path]) => path), ['/api/config', '/api/visit'], 'the new address is asked for once');
   assert.equal(p.fetched[0][1].cache, 'no-store');
 
   const none = page({ config: { canonicalOrigin: null } });
   assert.equal(await none.mover.newAddress(), null);
+});
+
+// ---------------------------------------------------------------------------
+// Where the links a page makes point
+// ---------------------------------------------------------------------------
+
+test('links are for the new address when the page is at it, or has just seen it answer', async () => {
+  // At the new address already.
+  const there = page({ href: `${NEW}/organize#${TOKEN}` });
+  assert.equal(await there.run('organize', TOKEN), 'stayed');
+  assert.equal(await there.mover.linkOrigin(), NEW);
+  assert.deepEqual(there.sockets, [], 'nothing needed checking');
+  // At the old address, and the new one answered: the page is on its way
+  // there. (Its links would be for the new address, if it made any.)
+  const leaving = page({ href: `${OLD}/setup` });
+  assert.equal(await leaving.run('setup'), 'left');
+  assert.equal(await leaving.mover.linkOrigin(), NEW);
+});
+
+test('links are for the page’s own address when the new one did not answer, or was never checked', async () => {
+  // A setup link or an invitation is shown once. Made for an address that
+  // is not answering, it would not open; the first address always does.
+  for (const door of ['error', 'close', 'throw', 'silent']) {
+    const p = page({ href: `${OLD}/setup`, door });
+    assert.equal(await p.run('setup', undefined, WAIT.door), 'stayed', door);
+    assert.equal(await p.mover.linkOrigin(), OLD, `${door}: the page stayed, and so do its links`);
+    assert.equal(await p.mover.newAddress(), NEW, `${door}: though the server names a new address`);
+  }
+  // Stayed for another reason, without the new address being checked at all:
+  // the link was refused, or its own server gave no clear answer.
+  for (const link of [401, 500]) {
+    const p = page({ href: `${OLD}/organize#${TOKEN}`, link });
+    assert.equal(await p.run('organize', TOKEN), 'stayed');
+    assert.deepEqual(p.sockets, []);
+    assert.equal(await p.mover.linkOrigin(), OLD, String(link));
+  }
+  // Asked before the page has decided anything: its own address, and no check is started by asking.
+  const early = page({ href: `${OLD}/organize#${TOKEN}` });
+  assert.equal(await early.mover.linkOrigin(), OLD);
+  assert.deepEqual(early.sockets, []);
+  // No new address, or the server could not be asked.
+  const none = page({ config: { canonicalOrigin: null } });
+  assert.equal(await none.mover.linkOrigin(), OLD);
+  const offline = page({ config: () => { throw new Error('offline'); } });
+  assert.equal(await offline.mover.linkOrigin(), OLD);
+  // An address that is not a plain one is never used for links either.
+  const odd = page({ config: { canonicalOrigin: `${NEW}/elsewhere` } });
+  assert.equal(await odd.mover.linkOrigin(), OLD);
+});
+
+test('the organizer and setup pages build every link from linkOrigin, and nothing else', () => {
+  const read = (file) => fs.readFileSync(new URL(`../public/${file}`, import.meta.url), 'utf8');
+  const organize = read('js/organize.js');
+  assert.match(organize, /\n {2}linkBase = await linkOrigin\(\);\n/);
+  assert.equal(organize.match(/linkBase = /g).length, 2, 'set where the page opens, and to the page’s own address until then');
+  assert.match(organize, /^let linkBase = location\.origin;$/m);
+  assert.deepEqual(organize.match(/`\$\{[^}]+\}\/(visit|home|organize)#/g), ['`${linkBase}/visit#', '`${linkBase}/home#', '`${linkBase}/organize#']);
+  // The note about moving the home screen shows only where a link made here would move it.
+  assert.match(organize, /if \(movedTo && linkBase === movedTo && \$\('#moved-note'\)\) \{/);
+  const setup = read('js/setup.js');
+  assert.deepEqual(setup.match(/`\$\{[^}]+\}\/(visit|home|organize)#/g), ['`${linkBase}/home#', '`${linkBase}/organize#']);
+  assert.match(setup, /const linkBase = await linksAt;/);
+  for (const [file, script] of [['organize.js', organize], ['setup.js', setup]]) assert.doesNotMatch(script, /canonicalOrigin|there \|\| location\.origin/, file);
 });
 
 test('without a browser at all, it does nothing and does not throw', async () => {

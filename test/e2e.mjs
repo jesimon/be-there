@@ -1498,15 +1498,18 @@ try {
     await setup3.click('button[type=submit]');
     await setup3.waitForSelector('#done:not([hidden])');
     assert.equal(originOf(setup3), HERE, `${name}: the setup page stayed`);
-    // Links are for the new address from the day it is switched on, whether
-    // or not this page could reach it just now.
+    // The two links are shown once, so they must open: they are for the
+    // address this page is at, which answers, not for the one that does not.
     const annHome = new URL(await setup3.textContent('#home-link'));
     const annOrg = new URL(await setup3.textContent('#org-link'));
-    assert.equal(annHome.origin, world.canonicalOrigin);
-    assert.equal(annOrg.origin, world.canonicalOrigin);
+    assert.equal(annHome.origin, HERE, `${name}: the home screen link is for the address that answers`);
+    assert.equal(annOrg.origin, HERE);
+    assert.equal(await setup3.getAttribute('#org-open', 'href'), annOrg.href);
 
     const org3 = await ctx.newPage();
-    await org3.goto(`${HERE}/organize${annOrg.hash}`);
+    org3.on('dialog', (dialog) => dialog.accept());
+    // "Open the organizer page", as the setup page offers it.
+    await org3.goto(annOrg.href);
     await org3.waitForSelector('#content:not([hidden])');
     assert.equal(await org3.textContent('#title'), 'Ann’s home');
     assert.equal(originOf(org3), HERE, `${name}: the organizer page stayed`);
@@ -1515,19 +1518,21 @@ try {
     await org3.click('#invite button[type=submit]');
     await org3.waitForSelector('#new-link:not([hidden])');
     const benLink = new URL(await org3.textContent('#new-url'));
-    assert.equal(benLink.origin, world.canonicalOrigin);
-    assert.equal(await org3.isVisible('#moved-note'), true);
+    assert.equal(benLink.origin, HERE, `${name}: an invitation made now is for the address that answers`);
+    assert.equal(await org3.getAttribute('#new-open', 'href'), benLink.href);
+    // Nothing is said about moving the home screen: a link made here would not move it.
+    assert.equal(await org3.isVisible('#moved-note'), false);
     const benSecret = benLink.hash;
 
     const home3 = await ctx.newPage();
-    await home3.goto(`${HERE}/home${annHome.hash}`);
+    await home3.goto(annHome.href);
     await home3.waitForSelector('.person.pending');
     await home3.click('#start');
     await home3.click('.person.pending .btn.yes');
     assert.equal(originOf(home3), HERE, `${name}: the home screen stayed`);
 
     const ben = await ctx.newPage();
-    await ben.goto(`${HERE}/visit${benSecret}`);
+    await ben.goto(benLink.href);
     await ben.waitForFunction(() => { const b = document.querySelector('#visit'); return b && !b.hidden && !b.disabled; });
     assert.equal(ben.url(), `${HERE}/visit${benSecret}`, `${name}: the visitor page stayed, with its link`);
     await ben.click('#visit');
@@ -1536,10 +1541,17 @@ try {
     await hasVideoOn(home3, ben);
     await ben.click('#end');
     await home3.waitForSelector('#idle:not([hidden])');
+    // The other two links the organizer page makes are for this address too.
+    await org3.click('#new-home-link');
+    await org3.waitForSelector('#home-link-box:not([hidden])');
+    assert.equal(new URL(await org3.textContent('#home-url')).origin, HERE);
+    await org3.click('#new-org-link');
+    await org3.waitForSelector('#org-link-box:not([hidden])');
+    assert.equal(new URL(await org3.textContent('#org-url')).origin, HERE);
     for (const page of [setup3, org3, home3, ben]) assert.equal(originOf(page), HERE);
     await ctx.close();
   }
-  step('new address not answering: every page stayed where it was, and a visit worked');
+  step('new address not answering: every page stayed where it was, the links made there open at the address that answers, and a visit worked');
 
   // Two more ways the new address can be wrong, seen from the visitor's page:
   // a host that accepts the connection and then says nothing, and one that

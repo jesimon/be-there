@@ -1,11 +1,12 @@
 import { $, api, copyText } from './common.js';
-import { goToNewAddress, newAddress } from './moved.js';
+import { goToNewAddress, linkOrigin } from './moved.js';
 
 // If Be There has a new address, the home is set up there: this page goes
 // there by itself, and then `linksAt` never arrives and nothing is created
-// here. If the page stays, its two links still point at the new address once
-// there is one.
-const linksAt = goToNewAddress('setup').then(newAddress).then((there) => there || location.origin);
+// here. If the page stays (there is no new address, or it did not answer),
+// its two links are for the address it is at: they are shown only once, and
+// must open.
+const linksAt = goToNewAddress('setup').then(linkOrigin);
 
 const info = await api('/api/setup-info').catch(() => ({ needsPassword: false }));
 if (info.needsPassword) {
