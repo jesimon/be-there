@@ -257,6 +257,45 @@ legend { font-weight: 600; padding: 0 6px; }
   .call .captions:not(.is-status) { max-height: calc(2 * 1.25em + 0.7em); }
 }
 
+/* ---------- A picture that has stopped (home screen) ---------- */
+/* When the connection drops in the middle of a visit, the picture freezes
+   while the two devices look for each other again. One calm line says so,
+   across the middle of the picture, in large letters: white on near-black,
+   for someone who does not see well. It has no z-index of its own, so the
+   name with its red light and the buttons, which have one, are always on top
+   of it, whole and tappable. It sits in the middle of the screen, or higher
+   where the screen is short, so that it stays above the captions even when
+   they are three lines deep: --captions is how deep that is, --foot the room
+   they and the buttons take, and 2.45 letters is half of this line's own
+   height when it runs to three lines. */
+.picture-lost {
+  --letters: clamp(1.5rem, 3.4vw, 2.2rem);
+  --captions: calc(4.45 * clamp(1.7rem, 3.8vw, 2.6rem));
+  --foot: calc(132px + var(--captions));
+  position: absolute; left: 50%; top: min(50%, calc(100% - var(--foot) - 2.45 * var(--letters))); transform: translate(-50%, -50%); margin: 0;
+  box-sizing: border-box; width: max-content; max-width: calc(100% - 32px); text-align: center;
+  background: rgba(17, 17, 17, 0.88); color: #fff; padding: 0.5em 1em; border-radius: 18px;
+  font-size: var(--letters); font-weight: 700; line-height: 1.3;
+}
+/* A tablet held upright, or a phone: the captions sit higher there, above
+   the switch's own row (see the captions' rules above). */
+@media (max-width: 799px) and (min-height: 560px), (max-width: 559px) {
+  .picture-lost { --foot: calc(144px + max(88px, min(19.5vw, 180px)) + var(--captions)); }
+}
+/* A wide screen with little height (a phone on its side): in smaller
+   letters, just above where the captions go, and beside the small picture of
+   oneself, as the captions are. On the shortest the captions are two lines. */
+@media (max-height: 559px) and (min-width: 560px) {
+  .picture-lost {
+    top: auto; bottom: calc(130px + var(--captions)); transform: none;
+    left: 16px; right: calc(min(26vw, 240px) + 32px); width: fit-content; max-width: none; margin: 0 auto;
+    font-size: 1.2rem; padding: 0.35em 0.9em;
+  }
+}
+@media (max-height: 429px) {
+  .picture-lost { --captions: calc(3.2 * clamp(1.7rem, 3.8vw, 2.6rem)); }
+}
+
 /* The visitor's side only: one small line, under the name, saying how the two
    devices are connected. */
 .path-line {

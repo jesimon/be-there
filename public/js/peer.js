@@ -20,6 +20,7 @@ export const TIMES = {
   giveUp: 30_000,           // never connected: end the visit and say so
   relayAnswer: 5_000,       // how long to wait for the server's answer about the relay
   lostGrace: 6_000,         // a short drop often heals by itself
+  lostNotice: 2_000,        // the picture has been gone this long: worth saying so on the home screen
   failedVisitor: 20_000,    // connection failed and not back: the visitor ends the visit
   failedHome: 25_000,       // the home screen a little later, in case the visitor has gone
   lostLimit: 60_000,        // however it happened: this long without a connection ends the visit
@@ -28,6 +29,38 @@ export const TIMES = {
   pathChecks: [2_000, 6_000], // when to read how we are connected (the first reading can be wrong)
 };
 export const MAX_RESTARTS = 3;
+
+// For a page that says, in words, that the picture has stopped: tells it when
+// that has lasted long enough to be worth saying, and when it is over. Give
+// it every state that startCall's onState reports.
+//   onChange(true)   the picture stopped TIMES.lostNotice ago and is not back
+//   onChange(false)  it is back, or the visit is over
+// A drop that mends itself sooner than that is never mentioned.
+export function lostPicture(onChange, deps = {}) {
+  const later = deps.setTimeout || ((fn, ms) => setTimeout(fn, ms));
+  const cancel = deps.clearTimeout || ((id) => clearTimeout(id));
+  let timer = null;
+  let said = false;
+  const say = (lost) => { if (lost !== said) { said = lost; onChange(lost); } };
+  const forget = () => { cancel(timer); timer = null; };
+  return {
+    state(state) {
+      if (state === 'reconnecting') {
+        // Reported more than once while it lasts (dropped, then failed):
+        // the wait is counted from the first.
+        if (!said && timer === null) timer = later(() => { timer = null; say(true); }, TIMES.lostNotice);
+      } else if (state === 'connected' || state === 'no_connection') {
+        forget();
+        say(false);
+      }
+    },
+    // The visit is over, however it ended.
+    end() {
+      forget();
+      say(false);
+    },
+  };
+}
 
 // How the two devices are connected right now: { relayed } or null if unknown.
 // Works in Chrome and in WebKit (every browser on an iPhone or iPad).

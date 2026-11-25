@@ -90,6 +90,15 @@ const relay = {
   },
   async revoke(username) { turn.removeUser(username); relay.revoked.push(username); },
 };
+// The relay's one door on this machine. With `relay.cut`, nothing gets in or
+// out through it: for a visit that goes through the relay, that is its
+// network dying under it in the middle of the visit; put back, the network
+// returning. Our own server, and what the pages say to it, are not touched.
+relay.cut = false;
+const relayDoor = turn.network.sockets[0];
+const throughDoor = { emit: relayDoor.emit.bind(relayDoor), send: relayDoor.send.bind(relayDoor) };
+relayDoor.emit = (name, ...args) => (relay.cut && name === 'message' ? false : throughDoor.emit(name, ...args));
+relayDoor.send = (...args) => (relay.cut ? undefined : throughDoor.send(...args));
 
 // ----- Captions -----
 // Tried only when the files they need are on this machine, fetched and
@@ -721,11 +730,132 @@ try {
   assert.equal((await chosenPath(strict)).local, 'relay');
   assert.equal(relay.minted.length, 3, 'asked for once, though both devices noticed');
   assert.match(await home.textContent('#with-you-text'), /Sarah is with you/);
+  step(`a blocked network: the relay was asked for after ${(askedAfter / 1000).toFixed(1)} s and the visit connected through it`);
+
+  // ----- The picture stops in the middle of a visit -----
+  // This visit goes through the relay on this machine, so cutting the relay
+  // off is its network dying. Mary's screen is left with a picture that has
+  // stopped moving. Two seconds after her tablet notices, one calm line says
+  // so, in large letters over the picture; it goes when the picture is back.
+  const LOST_WORDS = 'The picture has stopped. Trying to get it back…';
+  await home.evaluate(() => {
+    // When the video link said what, and when the line came and went.
+    const pc = window.peersMade.at(-1);
+    window.linkStates = [];
+    pc.addEventListener('connectionstatechange', () => window.linkStates.push([pc.connectionState, Date.now()]));
+    window.lostLine = [];
+    const line = document.querySelector('#picture-lost');
+    new MutationObserver(() => window.lostLine.push([line.hidden ? '' : line.textContent, Date.now()])).observe(line, { attributes: true, attributeFilter: ['hidden'] });
+  });
+  const lostLineShows = (shows, ms) => home.waitForFunction((want) => document.querySelector('#picture-lost').hidden !== want, shows, { timeout: ms });
+  const pictureMoves = async (page) => {
+    const was = await page.evaluate(() => document.querySelector('#remote').currentTime);
+    await page.waitForFunction((t) => document.querySelector('#remote').currentTime > t + 0.3, was, { timeout: 20_000 });
+  };
+  assert.equal(await home.isVisible('#picture-lost'), false);
+  assert.equal(await home.textContent('#picture-lost'), '', 'no words in it until it has something to say');
+  await pictureMoves(home);
+  relay.cut = true;
+  await lostLineShows(true, 30_000);
+  assert.equal(await home.textContent('#picture-lost'), LOST_WORDS);
+  const stopped = await home.evaluate(() => ({ noticed: window.linkStates.find(([state]) => state === 'disconnected' || state === 'failed')[1], said: window.lostLine[0][1] }));
+  const saidAfter = stopped.said - stopped.noticed;
+  assert.ok(saidAfter >= 1900 && saidAfter < 3500, `the line came ${saidAfter} ms after the tablet noticed: not for a wobble, and not late`);
+  // Calm words only. The name, the red light and "End visit" are as they were.
+  assert.match(await home.textContent('#with-you-text'), /Sarah is with you/);
+  assert.doesNotMatch(await home.innerText('#call'), /relay|network|direct|connect/i);
+  assert.equal(await home.getAttribute('#picture-lost', 'role'), 'status');
+  const covers = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+  const lostLook = () => home.evaluate(() => {
+    const rect = (selector) => { const r = document.querySelector(selector).getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+    // Is this part what a finger in its middle would touch?
+    const onTop = (selector) => { const r = document.querySelector(selector).getBoundingClientRect(); return !!document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest(selector); };
+    const style = getComputedStyle(document.querySelector('#picture-lost'));
+    return {
+      line: rect('#picture-lost'), label: rect('#with-you'), light: rect('#with-you .live-dot'), end: rect('#end'), toggle: rect('#captions-toggle'), captions: rect('#captions'), self: rect('#local'),
+      screen: { width: innerWidth, height: innerHeight }, size: parseFloat(style.fontSize), weight: Number(style.fontWeight), color: style.color,
+      onTop: { label: onTop('#with-you'), light: onTop('#with-you .live-dot'), end: onTop('#end'), toggle: onTop('#captions-toggle') },
+    };
+  });
+  // On the tablet, and on the eight other sizes of screen the captions are
+  // measured on: the line is whole and on the screen, and it does not touch
+  // the name, the red light, "End visit", the captions or their switch.
+  const lostLineFits = async (what, captionsShown) => {
+    for (const [width, height] of [[1180, 820], [810, 1080], [768, 1024], [744, 1133], [1024, 768], [600, 960], [390, 844], [844, 390], [667, 375]]) {
+      await home.setViewportSize({ width, height });
+      const at = await lostLook();
+      const where = `${what} at ${width}x${height}`;
+      assert.ok(at.line.width > 0 && at.line.left >= 0 && at.line.right <= at.screen.width && at.line.top >= 0 && at.line.bottom <= at.screen.height, `${where}: the line is on the screen`);
+      for (const part of ['label', 'light', 'end', 'self', ...(captionsShown ? ['toggle', 'captions'] : [])]) assert.equal(covers(at.line, at[part]), false, `${where}: the line and ${part}: ${JSON.stringify([at.line, at[part]])}`);
+      for (const part of ['label', 'light', 'end', ...(captionsShown ? ['toggle'] : [])]) {
+        assert.ok(at.onTop[part], `${where}: ${part} is on top and can be tapped`);
+        assert.ok(at[part].left >= 0 && at[part].right <= at.screen.width && at[part].top >= 0 && at[part].bottom <= at.screen.height, `${where}: ${part} is whole`);
+      }
+      assert.ok(at.size >= 19 && at.weight >= 700 && at.color === 'rgb(255, 255, 255)', `${where}: bold white letters (${at.size}px)`);
+      if (height >= 560) assert.ok(at.size >= 24, `${where}: large letters (${at.size}px)`);
+    }
+    await home.setViewportSize({ width: 1180, height: 820 });
+  };
+  await lostLineFits('the line', false);
+  const onTablet = await lostLook();
+  assert.ok(onTablet.size >= 35, `on the tablet the letters are ${onTablet.size}px`);
+  assert.ok(Math.abs((onTablet.line.left + onTablet.line.right) / 2 - onTablet.screen.width / 2) <= 1 && Math.abs((onTablet.line.top + onTablet.line.bottom) / 2 - onTablet.screen.height / 2) <= 1, 'in the middle of the picture');
+  await snapAll(home, '13b-home-picture-has-stopped');
+  // With captions on, and three lines of them. (They are put on the screen
+  // by hand here, exactly as the page puts them: the place of things is the
+  // stylesheet's doing, and this server may not have captions at all.)
+  const captionsWere = await home.evaluate(() => {
+    const box = document.querySelector('#captions');
+    const toggle = document.querySelector('#captions-toggle');
+    const was = { toggleHidden: toggle.hidden, toggleText: toggle.textContent };
+    box.replaceChildren(...['Hello Mary, it is Sarah. I thought I would look in on you before lunch today.', 'The children send their love, and Tom says he will telephone on Sunday afternoon.', 'Shall I bring the photographs when I come on Thursday'].map((words) => { const p = document.createElement('p'); p.textContent = words; return p; }));
+    box.hidden = false;
+    toggle.hidden = false;
+    toggle.textContent = 'Captions on';
+    return was;
+  });
+  await lostLineFits('the line, with captions on', true);
+  await snapAll(home, '13c-home-picture-has-stopped-with-captions');
+  await home.evaluate((was) => {
+    const box = document.querySelector('#captions');
+    const toggle = document.querySelector('#captions-toggle');
+    box.replaceChildren();
+    box.hidden = true;
+    toggle.hidden = was.toggleHidden;
+    toggle.textContent = was.toggleText;
+  }, captionsWere);
+  // Sarah's page says its own word for it, in its one small line.
+  assert.equal(await strict.textContent('#path'), 'Reconnecting…');
+  // The network comes back: the picture moves again, and the line goes.
+  relay.cut = false;
+  await lostLineShows(false, 45_000);
+  assert.equal(await home.textContent('#picture-lost'), '');
+  await Promise.all([pictureMoves(home), pictureMoves(strict)]);
+  assert.equal(await home.isVisible('#call'), true);
+  assert.match(await home.textContent('#with-you-text'), /Sarah is with you/);
+  await pathLine(strict, 'Connected through the relay.');
+  const back = await home.evaluate(() => ({ states: window.linkStates.map(([state]) => state), line: window.lostLine.map(([words]) => words) }));
+  assert.equal(back.states.at(-1), 'connected');
+  assert.deepEqual(back.line, [LOST_WORDS, ''], 'shown once, and taken away once');
+  assert.equal(relay.minted.length, 3, 'it came back on the credentials the visit already had');
+  step(`the picture stopped in the middle of a visit: “${LOST_WORDS}” came ${(saidAfter / 1000).toFixed(1)} s after the tablet noticed, clear of the name, the red light, “End visit” and the captions on nine sizes of screen, and went when the picture came back`);
+
+  // It stops again, and this time Mary has had enough. "End visit" works
+  // with the line up, and the line goes with the visit.
+  relay.cut = true;
+  await lostLineShows(true, 30_000);
   // Mary ends it; the credentials stop working.
   await home.click('#end');
   await strict.waitForSelector('#lobby:not([hidden])');
+  assert.equal(await home.isVisible('#call'), false);
+  assert.equal(await home.isVisible('#idle'), true);
+  assert.deepEqual(await home.evaluate(() => [document.querySelector('#picture-lost').hidden, document.querySelector('#picture-lost').textContent]), [true, '']);
+  relay.cut = false;
   await until(() => relay.revoked.length === 3, 'the visit’s credentials to be revoked');
-  step(`a blocked network: the relay was asked for after ${(askedAfter / 1000).toFixed(1)} s and the visit connected through it`);
+  await home.waitForTimeout(2500);
+  assert.equal(await home.isVisible('#picture-lost'), false, 'and it does not come back after the visit');
+  assert.equal(await home.isVisible('#note'), false, 'a visit Mary ended herself is not called one that could not connect');
+  step('the picture stopped again and Mary tapped “End visit”: the visit ended and the line went with it');
 
   // The same phone when the relay cannot be reached either: after 30 seconds
   // both sides are told plainly, and the home screen goes back to its clock.

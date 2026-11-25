@@ -4,7 +4,8 @@
 // happens when it answers, and when a visit that cannot connect is ended.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { startCall, pathInfo, PUBLIC_STUN, TIMES, MAX_RESTARTS } from '../public/js/peer.js';
+import fs from 'node:fs';
+import { startCall, pathInfo, lostPicture, PUBLIC_STUN, TIMES, MAX_RESTARTS } from '../public/js/peer.js';
 
 const flush = async () => { for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 
@@ -560,4 +561,189 @@ test('pathInfo: relayed when either end of the chosen pair is a relay', async ()
   const noTransport = { getStats: async () => new Map([['P', { type: 'candidate-pair', localCandidateId: 'L', remoteCandidateId: 'R', state: 'succeeded', nominated: true }], ['L', { candidateType: 'relay' }], ['R', { candidateType: 'host' }]]) };
   assert.deepEqual(await pathInfo(noTransport), { relayed: true });
   assert.equal(await pathInfo({ getStats: async () => new Map() }), null);
+});
+
+// ---------------------------------------------------------------------------
+// Saying that the picture has stopped
+// ---------------------------------------------------------------------------
+// When the connection drops in the middle of a visit, the home screen shows a
+// frozen picture for up to a minute. One calm line says so, but only once the
+// picture has been gone for two seconds: a wobble is not worth a word.
+
+// What the page is told, and when, as states come in.
+function lostLine() {
+  const clock = fakeClock();
+  const told = [];
+  const line = lostPicture((lost) => told.push(lost), { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout });
+  return { clock, told, line, get showing() { return told.at(-1) === true; } };
+}
+
+test('a picture that has stopped: said after two seconds, and taken back when it returns', async () => {
+  assert.equal(TIMES.lostNotice, 2_000);
+  const p = lostLine();
+  // A visit that simply connects never mentions it.
+  p.line.state('connecting');
+  p.line.state('connected');
+  await p.clock.advance(60_000);
+  assert.deepEqual(p.told, []);
+  assert.equal(p.clock.waiting, 0);
+  // The picture stops.
+  p.line.state('reconnecting');
+  await p.clock.advance(1999);
+  assert.deepEqual(p.told, [], 'not yet: it may mend itself');
+  await p.clock.advance(1);
+  assert.deepEqual(p.told, [true], 'two seconds on, the page says so');
+  // It stays for as long as the picture is gone, however often that is reported.
+  p.line.state('reconnecting');
+  p.line.state('reconnecting');
+  await p.clock.advance(30_000);
+  assert.deepEqual(p.told, [true]);
+  assert.equal(p.clock.waiting, 0);
+  // The picture is back.
+  p.line.state('connected');
+  assert.deepEqual(p.told, [true, false]);
+  await p.clock.advance(60_000);
+  assert.deepEqual(p.told, [true, false]);
+  // And it can happen again in the same visit.
+  p.line.state('reconnecting');
+  await p.clock.advance(2000);
+  assert.deepEqual(p.told, [true, false, true]);
+  p.line.state('connected');
+  assert.deepEqual(p.told, [true, false, true, false]);
+});
+
+test('a picture that has stopped: a wobble shorter than two seconds is never mentioned', async () => {
+  const p = lostLine();
+  p.line.state('connected');
+  for (const wobble of [0, 300, 1000, 1999]) {
+    p.line.state('reconnecting');
+    await p.clock.advance(wobble);
+    p.line.state('connected');
+    await p.clock.advance(10_000);
+  }
+  assert.deepEqual(p.told, [], 'nothing was ever shown');
+  assert.equal(p.clock.waiting, 0);
+  // The two seconds are counted from the first report, not from the latest:
+  // "dropped" and then "failed" a second later is one stoppage, not two.
+  p.line.state('reconnecting');
+  await p.clock.advance(1500);
+  p.line.state('reconnecting');
+  await p.clock.advance(499);
+  assert.deepEqual(p.told, []);
+  await p.clock.advance(1);
+  assert.deepEqual(p.told, [true]);
+});
+
+test('a picture that has stopped: the line goes when the visit ends, however it ends', async () => {
+  // Ended while the line is up.
+  const shown = lostLine();
+  shown.line.state('connected');
+  shown.line.state('reconnecting');
+  await shown.clock.advance(2000);
+  assert.equal(shown.showing, true);
+  shown.line.end();
+  assert.deepEqual(shown.told, [true, false]);
+  shown.line.end();
+  assert.deepEqual(shown.told, [true, false], 'ending twice says nothing more');
+  // Ended before the two seconds were up: the line never appears, also not later.
+  const early = lostLine();
+  early.line.state('connected');
+  early.line.state('reconnecting');
+  await early.clock.advance(1000);
+  early.line.end();
+  await early.clock.advance(60_000);
+  assert.deepEqual(early.told, []);
+  assert.equal(early.clock.waiting, 0, 'no timer outlives the visit');
+  // The picture never came back, and the visit was ended for it.
+  const gone = lostLine();
+  gone.line.state('connected');
+  gone.line.state('reconnecting');
+  await gone.clock.advance(2000);
+  gone.line.state('no_connection');
+  assert.deepEqual(gone.told, [true, false]);
+  // A state it does not know (from a newer peer.js) changes nothing.
+  const odd = lostLine();
+  odd.line.state('something-new');
+  odd.line.state(undefined);
+  await odd.clock.advance(10_000);
+  assert.deepEqual(odd.told, []);
+  // The next visit starts clean.
+  shown.line.state('connecting');
+  shown.line.state('connected');
+  await shown.clock.advance(10_000);
+  assert.deepEqual(shown.told, [true, false]);
+});
+
+test('a picture that has stopped: on the home screen’s own video link, from the drop to the end', async () => {
+  // The real timeline of a home screen (startCall), feeding the line, on one clock.
+  const t = await side({ role: 'home' });
+  const told = [];
+  const line = lostPicture((lost) => told.push(lost), { setTimeout: t.clock.setTimeout, clearTimeout: t.clock.clearTimeout });
+  // Hands on what the video link has reported since last time, as home.js does at once.
+  const feed = () => { for (const state of t.seen.states.splice(0)) line.state(state); };
+  await t.call.handleSignal({ sdp: { type: 'offer', sdp: 'their offer' } });
+  await t.become('connected');
+  feed();
+  assert.deepEqual(told, []);
+  // The network dies: the browser reports "disconnected".
+  await t.become('disconnected');
+  feed();
+  await t.clock.advance(1999);
+  assert.deepEqual(told, []);
+  await t.clock.advance(1);
+  assert.deepEqual(told, [true]);
+  // It comes back.
+  await t.become('connected');
+  feed();
+  assert.deepEqual(told, [true, false]);
+  // It dies again, for good: "disconnected", then "failed"; 25 seconds later
+  // the home screen ends the visit, and the line goes with it.
+  await t.become('disconnected');
+  feed();
+  await t.clock.advance(2000);
+  assert.deepEqual(told, [true, false, true]);
+  await t.become('failed');
+  feed();
+  assert.deepEqual(told, [true, false, true], 'still the one line');
+  await t.clock.advance(TIMES.failedHome);
+  feed();
+  assert.deepEqual(t.of('end'), [{ type: 'end', reason: 'no_connection' }]);
+  assert.deepEqual(told, [true, false, true, false]);
+});
+
+test('a picture that has stopped: the home screen’s line, its words, and where it is wired', () => {
+  const read = (file) => fs.readFileSync(new URL(`../public/${file}`, import.meta.url), 'utf8');
+  const home = read('js/home.js');
+  const html = read('home.html');
+  const css = read('css/style.css');
+  // One line, inside the visit, empty and hidden until it has something to say.
+  assert.match(html, /<p id="picture-lost" class="picture-lost" role="status" hidden><\/p>/);
+  const visit = html.slice(html.indexOf('<div id="call"'), html.indexOf('<script'));
+  assert.ok(visit.includes('id="picture-lost"'));
+  // Its words: calm, plain, and nothing about how the visit is connected.
+  const words = /const PICTURE_LOST = '([^']+)';/.exec(home)[1];
+  assert.equal(words, 'The picture has stopped. Trying to get it back…');
+  assert.doesNotMatch(words, /relay|network|direct|connect|internet|wi-?fi|signal|server|error|fail|!/i);
+  // Shown and hidden by the rule above, and by nothing else.
+  assert.match(home, /const pictureLost = lostPicture\(\(lost\) => \{\n\s+const words = \$\('#picture-lost'\);\n\s+if \(!words\) return;\n\s+words\.textContent = lost \? PICTURE_LOST : '';\n\s+words\.hidden = !lost;\n\}\);/);
+  assert.equal(home.match(/#picture-lost/g).length, 1);
+  assert.equal(home.match(/PICTURE_LOST/g).length, 2);
+  // Fed by this visit's video link only (never by one that is over)…
+  assert.match(home, /onState: \(state\) => \{\n\s+if \(peer !== mine\) return;\n\s+if \(state === 'no_connection'\) couldNotConnect\(\);\n\s+else pictureLost\.state\(state\);\n\s+\},/);
+  // …and every way a visit ends goes through endLocal, which takes the line away.
+  assert.match(home, /function endLocal\(\) \{\n\s+hideKnock\(\);\n\s+try \{ endCaptions\(\); \} catch \{[^}]*\}\n\s+pictureLost\.end\(\);/);
+  assert.equal(home.match(/pictureLost\./g).length, 2);
+  // The visitor's page has its own small line, and none of this.
+  for (const file of ['js/visit.js', 'visit.html']) assert.doesNotMatch(read(file), /picture-lost|lostPicture|The picture has stopped/, file);
+  // Large letters, white on near-black, and no z-index of its own: the name
+  // with its red light and the buttons, which have one, stay on top of it.
+  const rule = /\n\.picture-lost \{([^}]+)\}/.exec(css)[1];
+  assert.match(rule, /--letters: clamp\(1\.5rem, [\d.]+vw, [\d.]+rem\);/, 'never smaller than 24 px');
+  assert.match(rule, /font-size: var\(--letters\); font-weight: 700;/);
+  assert.match(rule, /color: #fff;/);
+  const everyRule = css.match(/\.picture-lost \{[^}]+\}/g);
+  assert.equal(everyRule.length, 4, 'the line, and its place on three kinds of screen');
+  assert.doesNotMatch(everyRule.join('\n'), /z-index/);
+  assert.match(css, /\.home-screen \.with-you \{ z-index: 1; \}/);
+  assert.match(css, /\.home-screen \.call-bar \{\n\s+position: absolute; left: 16px; right: 16px; bottom: 20px; z-index: 1;/);
 });

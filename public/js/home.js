@@ -6,7 +6,7 @@ import { $, el, initials, rememberedToken, forgetToken, connect, getCamera, stop
 // Read as a whole, so that a newer name (soundContext) is simply missing, not
 // an error, if a browser pairs this file with a common.js it kept from before.
 import * as shared from './common.js';
-import { startCall } from './peer.js';
+import { startCall, lostPicture } from './peer.js';
 import { getPhotoUrl, cachedPhotoUrl, keepOnlyPhotos, photoFetcher, showFace, createFaces } from './photo.js';
 
 const token = rememberedToken('home');
@@ -118,6 +118,22 @@ function showNote(text) {
   $('#note').hidden = !text;
   if (text) noteTimer = setTimeout(() => showNote(''), 60_000);
 }
+
+// ----- A picture that has stopped -----
+// When the connection drops in the middle of a visit, the picture freezes
+// while the two devices look for each other again, for up to a minute. One
+// calm line says so, in large letters over the picture, so that a face that
+// has stopped moving is not left unexplained. It goes when the picture is
+// back, and when the visit ends. It says what has happened and nothing about
+// how the visit is connected. A wobble that mends itself within two seconds
+// is not mentioned.
+const PICTURE_LOST = 'The picture has stopped. Trying to get it back…';
+const pictureLost = lostPicture((lost) => {
+  const words = $('#picture-lost');
+  if (!words) return;
+  words.textContent = lost ? PICTURE_LOST : '';
+  words.hidden = !lost;
+});
 
 // ----- Captions (a trial) -----
 // During a visit the screen can show, in large letters, what the visitor is
@@ -327,8 +343,13 @@ async function answer() {
       try { captions?.listenTo(remote); } catch { /* the visit goes on without captions */ }
     },
     // The video never connected, or was lost for good: back to the clock,
-    // with a few plain words. Nothing else about the connection is shown here.
-    onState: (state) => { if (state === 'no_connection' && peer === mine) couldNotConnect(); },
+    // with a few plain words. While a picture that was lost is being got
+    // back, one line says so. Nothing else about the connection is shown here.
+    onState: (state) => {
+      if (peer !== mine) return;
+      if (state === 'no_connection') couldNotConnect();
+      else pictureLost.state(state);
+    },
   });
   peer = mine;
   try {
@@ -354,6 +375,7 @@ function couldNotConnect() {
 function endLocal() {
   hideKnock();
   try { endCaptions(); } catch { /* nothing was on */ }
+  pictureLost.end();
   peer?.close();
   peer = null;
   stopStream(stream);
