@@ -1398,6 +1398,44 @@ try {
   await bookmarkCtx.close();
   step('new address: a remembered link without its # arrived with its secret');
 
+  // A link that no longer works is never taken to the new address. Here a
+  // phone remembers a working link at the new address (Tom's), and then
+  // opens, at the old address, the link of someone who has since been
+  // removed. Taken along, the dead link would push the working one out of
+  // the phone's memory there, and then be refused. It stays where it is.
+  const asRoseOrganizer = (pathname, method, body) => fetch(`${NEW}${pathname}`, { method, headers: { Authorization: `Bearer ${orgSecret.slice(1)}`, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  const una = await (await asRoseOrganizer('/api/organize/visitors', 'POST', { name: 'Una' })).json();
+  assert.equal((await asRoseOrganizer(`/api/organize/visitors/${una.visitor.id}`, 'DELETE')).status, 200);
+  const phoneCtx = await browser.newContext({ viewport: SIZES.phone });
+  const there = await phoneCtx.newPage();
+  await there.goto(`${NEW}/visit${tomSecret}`);
+  await there.waitForFunction(() => document.querySelector('#title')?.textContent === 'Visit Rose');
+  await there.close();
+  assert.equal(await rememberedAt(phoneCtx, NEW, 'bethere.visit'), tomSecret.slice(1));
+  const stale = await phoneCtx.newPage();
+  const staleAsked = [];
+  stale.on('request', (request) => staleAsked.push(request.url()));
+  stale.on('websocket', (socket) => staleAsked.push(socket.url()));
+  await stale.goto(`${OLD}/visit#${una.token}`);
+  await shows(stale, '#title', 'This link no longer works');
+  await shows(stale, '#state', 'Ask the family for a new one.');
+  assert.equal(await stale.isVisible('#visit'), false);
+  await stale.waitForTimeout(1500);
+  assert.equal(stale.url(), `${OLD}/visit#${una.token}`, 'the page stayed at the old address');
+  assert.deepEqual(staleAsked.filter((url) => !url.startsWith(`${OLD}/`)), [], 'and asked nothing of the new address: not even whether it answers');
+  assert.deepEqual(staleAsked.filter((url) => url.endsWith('/ws')), [], 'its own server’s answer was enough: no live connection was made');
+  assert.equal(staleAsked.filter((url) => url === `${OLD}/api/visit`).length, 1, 'it asked its own server once');
+  assert.equal(await rememberedAt(phoneCtx, NEW, 'bethere.visit'), tomSecret.slice(1), 'the working link is still remembered at the new address');
+  assert.equal(await rememberedAt(phoneCtx, OLD, 'bethere.visit'), null, 'and the dead one is forgotten where it was refused');
+  await snapAll(stale, '18b-stale-link-stays-at-the-old-address');
+  // The working link still opens there, without its # part.
+  const still = await phoneCtx.newPage();
+  await still.goto(`${NEW}/visit`);
+  await still.waitForFunction(() => document.querySelector('#title')?.textContent === 'Visit Rose');
+  assert.equal(new URL(still.url()).hash, tomSecret);
+  await phoneCtx.close();
+  step('new address: a removed visitor’s link stayed at the old address and said it no longer works; the working link remembered at the new address was untouched');
+
   // Moving the home screen is done by the family: a new home screen link from
   // the organizer page, opened on the tablet.
   await org2.click('#new-home-link');
@@ -1423,10 +1461,24 @@ try {
   const newOrgLink = await org2.textContent('#org-url');
   assert.ok(newOrgLink.startsWith(`${NEW}/organize#`));
   assert.equal(org2.url(), newOrgLink);
+  // The organizer link that was just replaced, opened at the old address (an
+  // old bookmark): it is not taken along either, and the page says so there.
+  const oldBookmark = await family.newPage();
+  const bookmarkAsked = [];
+  oldBookmark.on('request', (request) => bookmarkAsked.push(request.url()));
+  oldBookmark.on('websocket', (socket) => bookmarkAsked.push(socket.url()));
+  await oldBookmark.goto(`${OLD}/organize${orgSecret}`);
+  await shows(oldBookmark, '#error', 'This organizer link does not work. Ask for a new one.');
+  await shows(oldBookmark, '#title', 'Be There');
+  await oldBookmark.waitForTimeout(1000);
+  assert.equal(oldBookmark.url(), `${OLD}/organize${orgSecret}`);
+  assert.equal(await oldBookmark.isVisible('#content'), false);
+  assert.deepEqual(bookmarkAsked.filter((url) => !url.startsWith(`${OLD}/`)), [], 'the new address was not asked anything');
+  assert.equal(bookmarkAsked.filter((url) => url === `${OLD}/api/organize`).length, 1, 'one question to its own server, used for both the move and the page');
   await tabletCtx.close();
   await tomCtx.close();
   await family.close();
-  step('new address: the home screen moved when its new link was opened on the tablet, and a visit worked there');
+  step('new address: the home screen moved when its new link was opened on the tablet, and a visit worked there; a replaced organizer link stayed at the old address and said so');
 
   // ----- When the new address does not answer -----
   // Its name leads nowhere: once to a port browsers will not talk to at all,

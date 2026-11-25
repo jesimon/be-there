@@ -2,7 +2,7 @@
 // in, if the person at home allows it).
 import { $, rememberedToken, forgetToken, connect, getCamera, stopStream } from './common.js';
 import { startCall as startPeer } from './peer.js';
-import { goToNewAddress } from './moved.js';
+import { goToNewAddress, linkAccepted } from './moved.js';
 
 // "?relay=1" before the # sends this visit through the relay from the start:
 // a way to check that the relay works. Read it first, because remembering the
@@ -171,6 +171,18 @@ function onMessage(msg) {
   }
 }
 
+// The server has turned this link away: it was removed, replaced or never
+// existed. Say so, and forget it on this phone.
+function refused() {
+  forgetToken('visit');
+  endLocal();
+  $('#title').textContent = 'This link no longer works';
+  $('#state').textContent = 'Ask the family for a new one.';
+  $('#state').className = 'status-pill paused';
+  $('#visit').hidden = true;
+  $('#hint').textContent = '';
+}
+
 function start() {
   if (!token) {
     $('#title').textContent = 'This link is missing its key';
@@ -184,19 +196,13 @@ function start() {
     token,
     onMessage,
     onState: (s) => { if (s === 'closed' && phase !== 'idle') endLocal('offline'); },
-    onRejected: () => {
-      forgetToken('visit');
-      endLocal();
-      $('#title').textContent = 'This link no longer works';
-      $('#state').textContent = 'Ask the family for a new one.';
-      $('#state').className = 'status-pill paused';
-      $('#visit').hidden = true;
-      $('#hint').textContent = '';
-    },
+    onRejected: refused,
   });
 }
 
 // If Be There has a new address, go there first, with the link, before this
 // page connects to anything: a visit is never interrupted by the move. When
 // the page moves, this never comes back and nothing is started here.
-goToNewAddress('visit', token).then(start);
+// Only a link this page's own server has just accepted is taken along: one
+// it refuses stays here, and the page says here that it no longer works.
+goToNewAddress('visit', token, () => linkAccepted('/api/visit', token)).then((stayed) => (stayed === 'refused' ? refused() : start()));

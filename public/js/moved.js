@@ -8,9 +8,15 @@
 //   - the server names a new address (it only ever names the one fixed in
 //     lib/address.js),
 //   - this is not the home screen,
+//   - the page's own server has just accepted the page's link, if it has one,
 //   - the new address answers right now, at the very door visits use.
 // The link's secret travels after the #, which is never sent to any server.
 // Nothing is forgotten at the old address, which keeps working for ever.
+//
+// A link the server would refuse is never taken along. The device may
+// remember a newer, working link at the new address; a stale one arriving
+// there would take its place, and then be refused. It stays where it is,
+// and the page says there that it no longer works.
 //
 // The home screen never moves by itself. On the new address the tablet asks
 // for the camera and microphone once more, and that question must not come up
@@ -24,7 +30,7 @@
 export const MOVES_BY_ITSELF = Object.freeze(['visit', 'organize', 'setup']);
 
 // How long to wait, in milliseconds, before deciding to stay.
-export const WAIT = { config: 4000, door: 4000 };
+export const WAIT = { config: 4000, door: 4000, link: 4000 };
 
 // A plain web address (scheme, host, port) and nothing else, or null.
 function plainOrigin(value) {
@@ -73,6 +79,31 @@ export function createMover(deps = {}) {
     return asked;
   }
 
+  // Does this page's own server still accept this link? Asked of the address
+  // the page is at and no other, with the secret as a Bearer token, as the
+  // page's own requests carry it.
+  //   true   it does (200)
+  //   false  it does not: the link no longer works (401 or 404)
+  //   null   no telling: no answer in time, or any other answer
+  // Never rejects.
+  async function linkAccepted(path, token) {
+    if (!token || typeof path !== 'string' || !/^\/(?!\/)/.test(path)) return null;
+    const Stop = get('AbortController');
+    const stop = Stop ? new Stop() : null;
+    let timer;
+    const tooLate = new Promise((resolve) => { timer = later(() => { stop?.abort(); resolve(null); }, WAIT.link); });
+    const answer = (async () => {
+      const res = await get('fetch')(path, { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store', ...(stop ? { signal: stop.signal } : {}) });
+      if (res.status === 200) return true;
+      return res.status === 401 || res.status === 404 ? false : null;
+    })().catch(() => null);
+    try {
+      return await Promise.race([answer, tooLate]);
+    } finally {
+      cancel(timer);
+    }
+  }
+
   // Can visits work there? Open the same live connection every page uses,
   // wait for it to open, and close it again. Nothing is sent on it.
   function doorOpens(there) {
@@ -101,26 +132,40 @@ export function createMover(deps = {}) {
 
   // Call once, when the page loads, before it connects to anything. `kind` is
   // the page ('visit', 'organize' or 'setup'); `token` is its link's secret,
-  // if it has one. If the page is to move, this never returns: the browser is
-  // on its way. Otherwise it returns and the page carries on where it is.
-  // Never throws.
-  async function goToNewAddress(kind, token) {
+  // if it has one. `accepted` is how to learn whether this page's own server
+  // still accepts that link: a function that gives true, false or null (see
+  // linkAccepted above). It is asked only when the page would otherwise move,
+  // and before anything is opened at the new address.
+  //
+  // If the page is to move, this never returns: the browser is on its way.
+  // Otherwise it returns and the page carries on where it is: 'refused' when
+  // its own server has just refused the link (the page should say so), and
+  // nothing in every other case. A link moves only on a plain yes: with no
+  // answer, or no way to ask, the page stays. Never throws.
+  async function goToNewAddress(kind, token, accepted) {
     try {
-      if (!MOVES_BY_ITSELF.includes(kind)) return;
+      if (!MOVES_BY_ITSELF.includes(kind)) return undefined;
       const here = get('location');
       const there = await newAddress();
-      if (!there || there === here.origin) return;
-      if (!(await doorOpens(there))) return;
+      if (!there || there === here.origin) return undefined;
+      if (token) {
+        const answer = typeof accepted === 'function' ? await accepted() : null;
+        if (answer === false) return 'refused';
+        if (answer !== true) return undefined;
+      }
+      if (!(await doorOpens(there))) return undefined;
       here.replace(`${there}${here.pathname}${here.search}${token ? `#${encodeURIComponent(token)}` : ''}`);
       await new Promise(() => {});
     } catch { /* the new address is not ready: stay here */ }
+    return undefined;
   }
 
-  return { goToNewAddress, newAddress };
+  return { goToNewAddress, newAddress, linkAccepted };
 }
 
 // The one for this page.
 let page = null;
 const mine = () => (page ||= createMover());
-export const goToNewAddress = (kind, token) => mine().goToNewAddress(kind, token);
+export const goToNewAddress = (kind, token, accepted) => mine().goToNewAddress(kind, token, accepted);
 export const newAddress = () => mine().newAddress();
+export const linkAccepted = (path, token) => mine().linkAccepted(path, token);

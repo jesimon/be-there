@@ -153,18 +153,23 @@ function render(online, relay) {
   $('#content').hidden = false;
 }
 
-async function load() {
-  try {
-    const res = await call('/api/organize');
-    home = res.home;
-    loadPhotos();
-    render(res.online, res.relay);
-  } catch (err) {
+// Asks the server for the home. Never rejects: the answer is { res }, or
+// { err } with the server's own words (a link that does not work is a 401).
+const look = () => call('/api/organize').then((res) => ({ res }), (err) => ({ err }));
+
+function show({ res, err }) {
+  if (err) {
     $('#title').textContent = 'Be There';
     $('#error').textContent = err.message;
     $('#content').hidden = true;
+    return;
   }
+  home = res.home;
+  loadPhotos();
+  render(res.online, res.relay);
 }
+
+const load = async () => show(await look());
 
 $('#invite').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -234,9 +239,18 @@ document.addEventListener('click', (e) => {
 });
 
 async function start() {
+  // The page's first question to its own server, asked once: the answer says
+  // whether this link still works, and then fills the page.
+  const first = token ? look() : null;
   // If Be There has a new address, go there first, with the link. When the
-  // page moves, this never comes back and nothing is loaded here.
-  await goToNewAddress('organize', token);
+  // page moves, this never comes back and nothing is loaded here. Only a
+  // link the server has just accepted is taken along: one it refuses (401)
+  // stays here, and the page says so below.
+  await goToNewAddress('organize', token, async () => {
+    const { res, err } = await first;
+    if (res) return true;
+    return err.status === 401 || err.status === 404 ? false : null;
+  });
   const movedTo = await newAddress();
   if (movedTo) {
     linkBase = movedTo;
@@ -249,7 +263,7 @@ async function start() {
   }
   if (!token) $('#error').textContent = 'This page needs your organizer link.';
   else {
-    load();
+    show(await first);
     setInterval(load, 15_000);
   }
 }
