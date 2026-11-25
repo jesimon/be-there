@@ -60,6 +60,21 @@ During a visit the home screen can show, in very large letters, what the visitor
 
 Each link carries a long random secret after the `#`, which browsers never send to servers. Only a SHA-256 hash of each secret is stored. Removing a visitor, or making a new home screen or organizer link, makes the old link stop working at once. Every page is `noindex` and sends no referrer.
 
+### When a link stops working
+
+A page whose link the server refuses says so, and stops asking:
+
+- a visitor's page says “This link no longer works” and “Ask the family for a new one.” (the link was made up or mistyped, the visitor was removed, or the home was deleted);
+- a home screen shows the same words on a card (its link was replaced by a new home screen link, or the home was deleted);
+- a home screen whose link is opened on a second screen says “Open on another screen” on the first one. The second screen is now the home screen; reloading the first takes it back;
+- the organizer page says “This organizer link does not work. Ask for a new one.”
+
+The server tells the page in a message, `rejected`, just before it closes the connection, and also closes it with a number that means the same (4001 to 4004). It says it both ways because the host's network (Render) does not pass that number on: the browser is told only that the connection closed. Before the message existed, a page there could not tell “refused” from “the connection dropped”. It showed “Loading…” for ever and knocked again every second, and two screens opened on one home screen link would have taken the home from each other, back and forth, ending each other's visits.
+
+A page forgets a link that no longer works. The home screen that was opened elsewhere keeps its link, so that reloading it works.
+
+A connection that drops for any other reason is tried again after 1, 2, 4, 8 and then every 15 seconds. The wait goes back to one second only once a connection has worked: the server said something on it, or it stayed open for 5 seconds. When a tablet wakes up, it tries at once.
+
 ### The two addresses
 
 Be There answers at two addresses, and both work for good:
@@ -87,11 +102,13 @@ The setup page (when it is done) and the organizer page (under "Links") carry fo
 ```
 npm install
 npm start            # http://localhost:3000, then open /setup
-npm test             # rules, storage, photos, the relay, the new address, captions and the server's visit flow
+npm test             # rules, storage, photos, the relay, the new address, captions, refused links
+                     # and the server's visit flow
 npm run e2e          # real visits between two Chromium browsers with fake cameras, directly and
                      # through a relay on this machine, a visitor's photo added, changed and
-                     # removed, captions of a recording of speech, and pages moving to the new
-                     # address (needs Playwright; takes about two and a half minutes)
+                     # removed, links the server refuses (in browsers that are not told why a
+                     # connection closed), captions of a recording of speech, and pages moving
+                     # to the new address (needs Playwright; takes about three minutes)
 npm run captions:fetch   # fetch the captions files (about 51 MB with the sample) and check them
 ```
 
@@ -120,6 +137,8 @@ Camera and microphone need HTTPS (or `localhost`).
 
 ## Not done yet
 
+- **Screens that were opened before the `rejected` message existed.** A page that was already open when this was deployed still runs its older script, which does not know the message. It works as before. If its link is refused while it is still open, it does what it always did on this host: knocks again every second until the page is reloaded. A home screen link opened on a second, newly loaded screen is taken back by such an older page a second later, and the newer screen then says “Open on another screen”. Reloading the tablet's page once after the update ends both.
+- **Seeing a refused link on the live service.** The fix is tested in Chromium with the close codes taken away inside the page, as Render's network takes them away. It still needs a first look on the live service: open `/visit#your-code` and see “This link no longer works”.
 - **Trying the relay for real.** It is tested against a relay on the developer's machine. It still needs a first check with the real Cloudflare key: "Test the relay" on the organizer page, then a visit from a phone on mobile data.
 - **Trying the move to the new address for real.** It is tested in Chromium, with two names for one server on the developer's machine. It still needs a first check on an iPhone and an iPad: open a visitor link at the old address and see it arrive at the new one, then move the home screen with a new home screen link.
 - The organizer page does not know which address the tablet is at, so its note about moving the home screen stays up after the tablet has moved.

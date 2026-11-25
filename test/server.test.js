@@ -247,6 +247,184 @@ test('a newer home screen replaces the old one, and bad links are refused', asyn
 });
 
 // ---------------------------------------------------------------------------
+// Turning a connection away
+// ---------------------------------------------------------------------------
+// The host's network does not pass WebSocket close codes on to a browser (on
+// Render they arrive as 1005 or 1006). So every refusal is also said in a
+// message, { type: 'rejected', code, reason }, sent just before the close.
+
+// Everything a connection hears from now on, in order, ending with its close.
+function heard(c) {
+  const log = [];
+  c.ws.on('message', (raw) => log.push(JSON.parse(raw.toString())));
+  return new Promise((resolve) => {
+    c.ws.on('close', (code, reason) => { log.push({ closed: code, reason: reason.toString() }); resolve(log); });
+  });
+}
+// The last thing said before the close is the refusal: the same number and
+// the same few words as the close itself, and nothing else.
+function assertRefused(log, code, reason, what) {
+  assert.ok(log.length >= 2, `${what}: a message, then the close`);
+  assert.deepEqual(log.at(-1), { closed: code, reason }, `${what}: the close code is the one it always was`);
+  assert.deepEqual(log.at(-2), { type: 'rejected', code, reason }, `${what}: “rejected” comes just before the close, with type, code and reason only`);
+  assert.equal(log.filter((m) => m.type === 'rejected').length, 1, `${what}: said once`);
+}
+
+test('refused: a link that does not work is told so in a message, then closed with 4001', async (t) => {
+  const w = await world(t);
+  const h = await w.household(['Sarah']);
+  // Made-up links, and links of the wrong kind for the page.
+  const tries = [['home', 'your-code'], ['visitor', 'your-code'], ['home', ''], ['visitor', ''], ['home', h.organizerToken], ['visitor', h.homeToken], ['home', h.people[0].token]];
+  for (const [role, token] of tries) {
+    const c = w.client(role, token);
+    const log = heard(c);
+    await c.ready;
+    assertRefused(await log, 4001, 'bad link', `${role} with “${token.slice(0, 9)}”`);
+    assert.equal((await log).length, 2, 'it is told nothing else: no home, no names');
+    assert.doesNotMatch(JSON.stringify(await log), /Mary|Sarah/);
+    if (token) assert.ok(!JSON.stringify(await log).includes(token), 'what was sent as the link is never said back');
+  }
+  // None of that disturbed the real home screen or the real visitor.
+  await settledPair(h.homeScreen, h.sarah);
+  assert.ok(!h.homeScreen.seen.some((m) => m.type === 'rejected') && !h.sarah.seen.some((m) => m.type === 'rejected'));
+});
+
+test('refused: a connection that never says who it is properly is closed with 4000 and no message', async (t) => {
+  const w = await world(t);
+  const c = w.client('organizer', 'anything');
+  const log = heard(c);
+  await c.ready;
+  assert.deepEqual(await log, [{ closed: 4000, reason: 'unknown role' }]);
+});
+
+test('refused: a home screen whose link is replaced by the organizer (4001)', async (t) => {
+  const w = await world(t);
+  const h = await w.household(['Sarah']);
+  const log = heard(h.homeScreen);
+  const made = await w.req('/api/organize/home-link', { token: h.organizerToken, method: 'POST' });
+  assert.equal(made.status, 200);
+  assertRefused(await log, 4001, 'link replaced', 'the old home screen');
+  assert.ok(!JSON.stringify(await log).includes(made.body.homeToken) && !JSON.stringify(await log).includes(h.homeToken));
+  // The old link is refused from then on; the new one works.
+  const again = w.client('home', h.homeToken);
+  const againLog = heard(again);
+  await again.ready;
+  assertRefused(await againLog, 4001, 'bad link', 'the old link, tried again');
+  const moved = w.client('home', made.body.homeToken);
+  await moved.ready;
+  await moved.next('state');
+  assert.ok(!moved.seen.some((m) => m.type === 'rejected'));
+  // Sarah was not turned away: only told that the screen went off and came back.
+  await h.sarah.next('status', (m) => m.view.status === 'available');
+  assert.ok(!h.sarah.seen.some((m) => m.type === 'rejected'));
+});
+
+test('refused: an older home screen replaced by a newer one (4004), and the newer one is left alone', async (t) => {
+  const w = await world(t);
+  const h = await w.visit(['Sarah']);
+  const older = heard(h.homeScreen);
+  const newer = w.client('home', h.homeToken);
+  await newer.ready;
+  await newer.next('state');
+  const log = await older;
+  assertRefused(log, 4004, 'replaced', 'the older home screen');
+  // The visit that was on the older screen was ended first.
+  assert.ok(log.findIndex((m) => m.type === 'ended') >= 0 && log.findIndex((m) => m.type === 'ended') < log.findIndex((m) => m.type === 'rejected'));
+  assert.equal((await h.sarah.next('ended')).reason, 'ended');
+  // The newer screen is the home screen now, and hears no refusal.
+  await h.sarah.next('status', (m) => m.view.canVisit);
+  h.sarah.send({ type: 'knock' });
+  assert.equal((await newer.next('knock')).name, 'Sarah');
+  assert.ok(!newer.seen.some((m) => m.type === 'rejected'));
+  assert.ok(!h.sarah.seen.some((m) => m.type === 'rejected'));
+});
+
+test('refused: a visitor the organizer removes (4003), on every phone they have open, during a visit too', async (t) => {
+  const w = await world(t);
+  const h = await w.visit(['Sarah', 'Tom']);
+  const [sarah, tom] = h.people;
+  const second = w.client('visitor', sarah.token);
+  await second.ready;
+  await second.next('status');
+  const logs = [heard(sarah.socket), heard(second)];
+  assert.equal((await w.req(`/api/organize/visitors/${sarah.id}`, { token: h.organizerToken, method: 'DELETE' })).status, 200);
+  const [inVisit, other] = await Promise.all(logs);
+  assertRefused(inVisit, 4003, 'removed', 'the phone that was visiting');
+  assertRefused(other, 4003, 'removed', 'their other phone');
+  // The one in the visit hears that it ended before it is turned away.
+  assert.deepEqual(inVisit.at(-3), { type: 'ended', reason: 'removed' });
+  for (const log of [inVisit, other]) assert.doesNotMatch(JSON.stringify(log.slice(-2)), /Sarah|Mary|Tom/);
+  // Tom and the home screen are not turned away.
+  await h.homeScreen.next('state', (m) => m.home.visitors.length === 1);
+  await tom.socket.next('status', (m) => m.view.canVisit);
+  assert.ok(!tom.socket.seen.some((m) => m.type === 'rejected') && !h.homeScreen.seen.some((m) => m.type === 'rejected'));
+  // Their link is refused from then on.
+  const again = w.client('visitor', sarah.token);
+  const againLog = heard(again);
+  await again.ready;
+  assertRefused(await againLog, 4001, 'bad link', 'the removed visitor’s link, tried again');
+});
+
+test('refused: a visitor who is gone by the time their next message comes (4003)', async (t) => {
+  const w = await world(t);
+  const h = await w.household(['Sarah']);
+  // Removed without their connection being closed for them (as could happen
+  // between the two steps of removing someone).
+  w.store.removeVisitor(h.home, h.sarahId);
+  const log = heard(h.sarah);
+  h.sarah.send({ type: 'knock' });
+  assertRefused(await log, 4003, 'removed', 'the removed visitor');
+  assert.ok(!h.homeScreen.seen.some((m) => m.type === 'knock'), 'and their knock went nowhere');
+});
+
+test('refused: everyone at a home the organizer deletes (4002)', async (t) => {
+  const w = await world(t);
+  const h = await w.visit(['Sarah', 'Tom']);
+  const second = w.client('visitor', h.people[1].token);
+  await second.ready;
+  await second.next('status');
+  const logs = [heard(h.homeScreen), heard(h.people[0].socket), heard(h.people[1].socket), heard(second)];
+  assert.equal((await w.req('/api/organize/home', { token: h.organizerToken, method: 'DELETE' })).status, 200);
+  const [homeLog, sarahLog, tomLog, secondLog] = await Promise.all(logs);
+  assertRefused(homeLog, 4002, 'home deleted', 'the home screen');
+  assertRefused(sarahLog, 4002, 'home deleted', 'the visitor who was visiting');
+  assertRefused(tomLog, 4002, 'home deleted', 'another visitor');
+  assertRefused(secondLog, 4002, 'home deleted', 'that visitor’s other phone');
+  // The visit was ended first, for both of its devices.
+  assert.ok(homeLog.some((m) => m.type === 'ended') && sarahLog.some((m) => m.type === 'ended'));
+  for (const log of [homeLog, sarahLog, tomLog, secondLog]) assert.doesNotMatch(JSON.stringify(log.slice(-2)), /Sarah|Mary|Tom/);
+});
+
+test('refused: a home that is gone by the time the next message comes (4002)', async (t) => {
+  const w = await world(t);
+  const h = await w.household(['Sarah']);
+  // Deleted without the connections being closed for them.
+  w.store.deleteHome(h.home);
+  const logs = [heard(h.homeScreen), heard(h.sarah)];
+  h.homeScreen.send({ type: 'pause', paused: true });
+  h.sarah.send({ type: 'knock' });
+  const [homeLog, sarahLog] = await Promise.all(logs);
+  assertRefused(homeLog, 4002, 'home deleted', 'the home screen');
+  assertRefused(sarahLog, 4002, 'home deleted', 'the visitor');
+});
+
+test('refused: every place the server turns a connection away goes through the one helper', () => {
+  const source = fs.readFileSync(fileURLToPath(new URL('../server.js', import.meta.url)), 'utf8');
+  // A close with 4001 to 4004 is written once, inside the helper, which sends the message first.
+  assert.match(source, /function refuse\(ws, code, reason\) \{\n\s+send\(ws, \{ type: 'rejected', code, reason \}\);\n\s+ws\.close\(code, reason\);\n\s+\}/);
+  assert.doesNotMatch(source, /\.close\(400[1-9]/, 'no close with a refusal code outside the helper');
+  const uses = source.match(/refuse\([^)]*\)/g).filter((use) => !use.startsWith('refuse(ws, code'));
+  assert.deepEqual(uses.map((use) => use.replace(/^refuse\((l\.homeSocket|ws), /, '').replace(/\)$/, '')).sort(), [
+    "4001, 'bad link'", "4001, 'bad link'", "4001, 'link replaced'",
+    "4002, 'home deleted'", "4002, 'home deleted'", "4002, 'home deleted'",
+    "4003, 'removed'", "4003, 'removed'",
+    "4004, 'replaced'",
+  ]);
+  // 4000 (no hello, or a role we do not know) is not a refusal of a link: closed without a message.
+  assert.deepEqual(source.match(/\.close\(4000, '[^']+'\)/g), [".close(4000, 'no hello')", ".close(4000, 'unknown role')"]);
+});
+
+// ---------------------------------------------------------------------------
 // The relay
 // ---------------------------------------------------------------------------
 
@@ -342,6 +520,16 @@ async function settled(v) {
   v.sarah.send({ type: 'signal', data: { mark } });
   await v.sarah.next('signal', (m) => m.data?.mark === mark);
   await v.homeScreen.next('signal', (m) => m.data?.mark === mark);
+}
+// Waits until the server has dealt with what a home screen and a visitor who
+// are not in a visit have sent so far: the home screen pauses and opens visits
+// again, which both are told about in order.
+async function settledPair(homeScreen, visitor) {
+  homeScreen.send({ type: 'pause', paused: true });
+  await visitor.next('status', (m) => m.view.status === 'paused');
+  homeScreen.send({ type: 'pause', paused: false });
+  await visitor.next('status', (m) => m.view.status !== 'paused');
+  await homeScreen.next('state', (m) => m.home.paused === false);
 }
 // A received message without the test client's own bookkeeping.
 const plain = ({ _used, ...msg }) => msg;

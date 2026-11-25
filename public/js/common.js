@@ -65,41 +65,119 @@ export function getConfig() {
 
 // A connection to the server that reconnects by itself (Wi-Fi drops, tablets
 // sleep). onMessage gets each message; onState gets 'open' or 'closed'.
-// A close code of 4001–4003 means the link no longer works: we stop trying.
-export function connect({ role, token, onMessage, onState, onRejected }) {
-  let ws;
+//
+// When the server turns this page away, we stop for good and call onRejected
+// once: the link does not work or was replaced (4001), the home was deleted
+// (4002), the visitor was removed (4003), or the home screen was opened on
+// another screen (4004). The server says so twice: in a message,
+// { type: 'rejected', code, reason }, and then as the close code. Either is
+// enough. The message is the one that counts, because the host's network does
+// not pass close codes on to a browser: there they arrive as 1005 or 1006,
+// which look just like a dropped connection.
+//
+// A connection that drops is tried again after 1, 2, 4, 8 and then every 15
+// seconds. The wait goes back to one second only when a connection has proved
+// itself: the server said something on it, or it stayed open for 5 seconds.
+// So a server that lets the page in and closes again at once is not asked
+// every second for ever.
+//
+// `deps` lets test/connect.test.js run this without a browser.
+export const RETRY = Object.freeze({ first: 1000, longest: 15_000, proven: 5000 });
+const refusal = (code) => Number.isInteger(code) && code >= 4001 && code <= 4004;
+
+export function connect({ role, token, onMessage, onState, onRejected, deps = {} }) {
+  const Socket = deps.WebSocket || globalThis.WebSocket;
+  const page = deps.document || globalThis.document;
+  const here = deps.location || globalThis.location;
+  const later = deps.setTimeout || ((fn, ms) => setTimeout(fn, ms));
+  const cancel = deps.clearTimeout || ((id) => clearTimeout(id));
+  let current = null;       // the connection in use: { socket, over, proven }
   let stopped = false;
-  let delay = 1000;
+  let delay = RETRY.first;
   let retry = null;
+
+  // This connection is finished as far as the page goes. Said once for each,
+  // and nothing it does after that counts: not a late message, and not its
+  // close code.
+  const finish = (link) => {
+    if (!link || link.over) return;
+    link.over = true;
+    cancel(link.proven);
+    link.socket.onopen = null;
+    link.socket.onmessage = null;
+    link.socket.onclose = null;
+    onState?.('closed');
+  };
+
+  // The server has turned this page away: stop for good.
+  const refused = (link, code, reason) => {
+    finish(link);
+    try { link.socket.close(); } catch { /* closed already */ }
+    if (stopped) return;
+    stopped = true;
+    cancel(retry);
+    onRejected?.(code, reason);
+  };
+
   const open = () => {
-    clearTimeout(retry);
-    ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
-    ws.onopen = () => {
-      delay = 1000;
-      ws.send(JSON.stringify({ type: 'hello', role, token, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }));
+    cancel(retry);
+    if (stopped) return;
+    // A connection that is still closing when the tablet wakes is left
+    // behind. It must not be heard afterwards: its close would start yet
+    // another connection beside the new one, and on a home screen each of
+    // the two would then be turned away as "opened on another screen".
+    if (current && !current.over) {
+      const old = current;
+      finish(old);
+      try { old.socket.close(); } catch { /* closed already */ }
+    }
+    const socket = new Socket(`${here.protocol === 'https:' ? 'wss' : 'ws'}://${here.host}/ws`);
+    const link = { socket, over: false, proven: null };
+    current = link;
+    socket.onopen = () => {
+      socket.send(JSON.stringify({ type: 'hello', role, token, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }));
+      // Still open in five seconds: a connection that works.
+      link.proven = later(() => { delay = RETRY.first; }, RETRY.proven);
       onState?.('open');
     };
-    ws.onmessage = (e) => {
-      try { onMessage(JSON.parse(e.data)); } catch (err) { console.error(err); }
+    socket.onmessage = (e) => {
+      let msg;
+      try { msg = JSON.parse(e.data); } catch (err) { console.error(err); return; }
+      if (msg?.type === 'rejected') {
+        // Turned away. This is for the connection, not for the page: it is
+        // never handed on. (A number we do not know is left to the close
+        // that follows it, which is tried again like any other.)
+        if (refusal(msg.code)) refused(link, msg.code, typeof msg.reason === 'string' ? msg.reason : '');
+        return;
+      }
+      // The server spoke: a connection that works.
+      delay = RETRY.first;
+      try { onMessage(msg); } catch (err) { console.error(err); }
     };
-    ws.onclose = (e) => {
-      onState?.('closed');
+    socket.onclose = (e) => {
+      finish(link);
       if (stopped) return;
-      if (e.code >= 4001 && e.code <= 4004) { stopped = true; onRejected?.(e.code, e.reason); return; }
-      retry = setTimeout(open, delay);
-      delay = Math.min(delay * 2, 15_000);
+      if (refusal(e?.code)) { refused(link, e.code, e.reason); return; }
+      retry = later(open, delay);
+      delay = Math.min(delay * 2, RETRY.longest);
     };
   };
   open();
   // A tablet that slept may hold a dead connection: when it wakes, reconnect
-  // at once instead of waiting for the next retry.
-  document.addEventListener('visibilitychange', () => {
-    if (stopped || document.visibilityState !== 'visible') return;
-    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) { delay = 1000; open(); }
+  // at once instead of waiting for the next retry. A page that was turned
+  // away stays as it is.
+  page.addEventListener('visibilitychange', () => {
+    if (stopped || page.visibilityState !== 'visible') return;
+    // 2 and 3: closing, and closed.
+    if (!current || current.over || current.socket.readyState >= 2) { delay = RETRY.first; open(); }
   });
   return {
-    send: (msg) => { if (ws?.readyState === 1) ws.send(JSON.stringify(msg)); },
-    close: () => { stopped = true; ws?.close(); },
+    send: (msg) => { if (current && !current.over && current.socket.readyState === 1) current.socket.send(JSON.stringify(msg)); },
+    close: () => {
+      stopped = true;
+      cancel(retry);
+      try { current?.socket.close(); } catch { /* closed already */ }
+    },
   };
 }
 

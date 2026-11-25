@@ -246,7 +246,7 @@ export function createApp({
     const token = store.resetHomeLink(req.home);
     // The old home screen stops working at once.
     const l = live(req.home.id);
-    if (l.homeSocket) l.homeSocket.close(4001, 'link replaced');
+    if (l.homeSocket) refuse(l.homeSocket, 4001, 'link replaced');
     res.json({ homeToken: token });
   });
   app.post('/api/organize/organizer-link', organizer, (req, res) => res.json({ organizerToken: store.resetOrganizerLink(req.home) }));
@@ -254,8 +254,8 @@ export function createApp({
     // End any visit first, so its relay credentials stop working too.
     endCallIf(req.home.id, () => true, 'ended');
     const l = live(req.home.id);
-    if (l.homeSocket) l.homeSocket.close(4002, 'home deleted');
-    for (const set of l.visitors.values()) for (const ws of set) ws.close(4002, 'home deleted');
+    if (l.homeSocket) refuse(l.homeSocket, 4002, 'home deleted');
+    for (const set of l.visitors.values()) for (const ws of set) refuse(ws, 4002, 'home deleted');
     lives.delete(req.home.id);
     store.deleteHome(req.home);
     res.json({ ok: true });
@@ -378,6 +378,22 @@ export function createApp({
   };
   const send = (ws, msg) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); };
 
+  // Turning a connection away: a link that does not work or has been
+  // replaced (4001), a home that was deleted (4002), a visitor who was
+  // removed (4003), a home screen that was opened on another screen (4004).
+  // The page is told in a message first, and then the connection is closed
+  // with the same number as its close code. Both, because the host's network
+  // does not pass close codes on to a browser (there they arrive as 1005 or
+  // 1006): without the message a page cannot tell "refused" from "the
+  // connection dropped", and knocks again every second for ever. Pages that
+  // were opened before this message existed take no notice of it, and still
+  // go by the close code where it reaches them. The reason is one of a few
+  // fixed words: never a name, and never anything from a link.
+  function refuse(ws, code, reason) {
+    send(ws, { type: 'rejected', code, reason });
+    ws.close(code, reason);
+  }
+
   function callInfo(home, call) {
     if (!call) return null;
     const v = home.visitors.find((x) => x.id === call.visitorId);
@@ -491,7 +507,7 @@ export function createApp({
 
   function dropVisitor(homeId, visitorId) {
     const set = live(homeId).visitors.get(visitorId);
-    if (set) for (const ws of set) ws.close(4003, 'removed');
+    if (set) for (const ws of set) refuse(ws, 4003, 'removed');
     live(homeId).visitors.delete(visitorId);
   }
 
@@ -579,19 +595,19 @@ export function createApp({
         if (msg.type !== 'hello') return;
         if (msg.role === 'home') {
           const home = store.homeByHomeToken(msg.token);
-          if (!home) return ws.close(4001, 'bad link');
+          if (!home) return refuse(ws, 4001, 'bad link');
           if (msg.timeZone && msg.timeZone !== home.timeZone) store.updateHome(home, { timeZone: msg.timeZone });
           const l = live(home.id);
           // One home screen at a time: a newer one replaces the old.
           if (l.homeSocket && l.homeSocket !== ws) {
             endCallIf(home.id, () => true, 'ended');
-            l.homeSocket.close(4004, 'replaced');
+            refuse(l.homeSocket, 4004, 'replaced');
           }
           l.homeSocket = ws;
           who = { role: 'home', homeId: home.id };
         } else if (msg.role === 'visitor') {
           const found = store.visitorByToken(msg.token);
-          if (!found) return ws.close(4001, 'bad link');
+          if (!found) return refuse(ws, 4001, 'bad link');
           const l = live(found.home.id);
           if (!l.visitors.has(found.visitor.id)) l.visitors.set(found.visitor.id, new Set());
           l.visitors.get(found.visitor.id).add(ws);
@@ -605,13 +621,13 @@ export function createApp({
       }
 
       const home = store.getHome(who.homeId);
-      if (!home) return ws.close(4002, 'home deleted');
+      if (!home) return refuse(ws, 4002, 'home deleted');
       if (who.role === 'home') {
         if (live(home.id).homeSocket !== ws) return;
         onHomeMessage(ws, home, msg);
       } else {
         const visitor = home.visitors.find((v) => v.id === who.visitorId && !v.removed);
-        if (!visitor) return ws.close(4003, 'removed');
+        if (!visitor) return refuse(ws, 4003, 'removed');
         onVisitorMessage(ws, home, visitor, msg);
       }
     });

@@ -14,8 +14,11 @@
 // as its microphone, captions are switched on at the home screen, and the
 // words must appear there, on the tablet alone: everything the home screen
 // sends during that visit is recorded and searched for them.
-// It takes about two and a half minutes, part of it waiting for a visit that
-// is meant not to connect.
+// And links the server refuses, in browsers whose WebSocket close codes are
+// taken away, as the host's network takes them away from real ones: each page
+// must say that its link no longer works, and must not knock again.
+// It takes about three minutes, part of it waiting for a visit that is meant
+// not to connect.
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
@@ -125,7 +128,8 @@ if (captionsHere) {
 // address too (it answers STUN as well), in place of Cloudflare's public STUN
 // server, so that no browser here asks anyone outside for anything.
 const env = { ICE_SERVERS: JSON.stringify([{ urls: `stun:127.0.0.1:${turnPort}` }]) };
-const srv = await startServer({ port: 0, store: createStore(':memory:'), setupPassword: '', env, relay, captions: captionsHere ? { dir: captionsDir } : { off: true } });
+const store = createStore(':memory:');
+const srv = await startServer({ port: 0, store, setupPassword: '', env, relay, captions: captionsHere ? { dir: captionsDir } : { off: true } });
 // Every request that reaches this server, from any page, in the order it came.
 const reached = [];
 srv.server.on('request', (req) => reached.push(`${req.method} ${req.url}`));
@@ -171,6 +175,20 @@ const blockDirect = () => {
   window.RTCPeerConnection = class extends Real {
     constructor(config = {}) { super({ ...config, iceTransportPolicy: 'relay' }); window.peersMade.push(this); }
     setConfiguration(config = {}) { return super.setConfiguration({ ...config, iceTransportPolicy: 'relay' }); }
+  };
+};
+// Takes the close code away from every WebSocket this page makes, as the
+// host's network does (on Render a browser is told 1005, "no code", whatever
+// the server closed with). The page can then learn that it was turned away
+// only from what the server says before it closes.
+const loseCloseCodes = () => {
+  const Real = window.WebSocket;
+  const noCode = (e) => new CloseEvent('close', { code: 1005, reason: '', wasClean: e.wasClean });
+  const without = (socket, fn) => (typeof fn === 'function' ? (e) => fn.call(socket, noCode(e)) : fn);
+  window.WebSocket = class extends Real {
+    set onclose(fn) { super.onclose = without(this, fn); }
+    get onclose() { return super.onclose; }
+    addEventListener(type, fn, options) { return super.addEventListener(type, type === 'close' ? without(this, fn) : fn, options); }
   };
 };
 // The two ends of the connection the browser chose, e.g. { local: 'relay', remote: 'host' }.
@@ -748,6 +766,128 @@ try {
   assert.equal(homePhotoRequests.length, 2, homePhotoRequests.join(', '));
   assert.deepEqual(visitorPhotoRequests, [], 'Sarah’s phone never asked for anything about a photo');
   step('photos: the home screen made one request for each version, and the visitor’s phone made none');
+
+  // ----- Links the server refuses, with the close codes lost on the way -----
+  // Every page here is in a browser that never sees a close code. Each must
+  // say, within about two seconds, that it was turned away, and then leave
+  // the server alone: one connection, and no more.
+  const turnedAway = [];
+  const withoutCloseCodes = async (name, viewport = SIZES.phone) => {
+    const ctx = await browser.newContext({ viewport });
+    await ctx.addInitScript(loseCloseCodes);
+    const page = await ctx.newPage();
+    const made = { name, page, ctx, sockets: [], closeCodes: [] };
+    page.on('websocket', (socket) => made.sockets.push(socket.url()));
+    // What the page itself is told when a connection of its own closes.
+    await page.exposeFunction('noteCloseCode', (code) => made.closeCodes.push(code));
+    await ctx.addInitScript(() => {
+      const Lossy = window.WebSocket;
+      window.WebSocket = class extends Lossy { constructor(...args) { super(...args); this.addEventListener('close', (e) => window.noteCloseCode(e.code)); } };
+    });
+    turnedAway.push(made);
+    return made;
+  };
+  // Waits until the page shows these words, and says how long that took.
+  const shows = async (page, selector, text) => {
+    const began = Date.now();
+    await page.waitForFunction(([sel, t]) => { const node = document.querySelector(sel); return node && !node.closest('[hidden]') && node.textContent === t; }, [selector, text], { timeout: 5000 });
+    return Date.now() - began;
+  };
+  const remembered = (page, key) => page.evaluate((k) => localStorage.getItem(k), key);
+  const asOrganizer = (pathname, token, method) => fetch(`${srv.url}${pathname}`, { method, headers: { Authorization: `Bearer ${token}` } });
+  const soon = (ms, what) => assert.ok(ms < 2500, `${what}: said after ${ms} ms`);
+
+  // A made-up link, as the owner tried on the live service: /visit#your-code.
+  const madeUpVisit = await withoutCloseCodes('a visitor page with a made-up link');
+  let began = Date.now();
+  await madeUpVisit.page.goto(`${srv.url}/visit#your-code`);
+  await shows(madeUpVisit.page, '#title', 'This link no longer works');
+  await shows(madeUpVisit.page, '#state', 'Ask the family for a new one.');
+  soon(Date.now() - began, madeUpVisit.name);
+  assert.equal(await madeUpVisit.page.isVisible('#visit'), false, 'and there is no button to knock with');
+  assert.equal(await remembered(madeUpVisit.page, 'bethere.visit'), null, 'the link is forgotten');
+  await snapAll(madeUpVisit.page, '19a-visitor-link-no-longer-works');
+  const madeUpHome = await withoutCloseCodes('a home screen with a made-up link', SIZES.tablet);
+  began = Date.now();
+  await madeUpHome.page.goto(`${srv.url}/home#your-code`);
+  await shows(madeUpHome.page, '#problem-title', 'This link no longer works');
+  await shows(madeUpHome.page, '#problem-text', 'Ask your family for the new home screen link.');
+  soon(Date.now() - began, madeUpHome.name);
+  assert.equal(await remembered(madeUpHome.page, 'bethere.home'), null);
+  await snapAll(madeUpHome.page, '19b-home-link-no-longer-works');
+  // The organizer page has no live connection of its own: it learns the same
+  // from its first question, and is not left on "Loading…" either.
+  const madeUpOrganizer = await withoutCloseCodes('an organizer page with a made-up link');
+  began = Date.now();
+  await madeUpOrganizer.page.goto(`${srv.url}/organize#your-code`);
+  await shows(madeUpOrganizer.page, '#error', 'This organizer link does not work. Ask for a new one.');
+  await shows(madeUpOrganizer.page, '#title', 'Be There');
+  soon(Date.now() - began, madeUpOrganizer.name);
+  assert.equal(await madeUpOrganizer.page.isVisible('#content'), false);
+  step('close codes lost: a visitor page, a home screen and an organizer page with made-up links each say so');
+
+  // A visitor the organizer removes while their page is open.
+  const joan = store.createHome({ personName: 'Joan', hours: { start: '00:00', end: '00:00' } });
+  const kit = store.addVisitor(joan.home, { name: 'Kit' });
+  store.updateVisitor(joan.home, kit.visitor.id, { approved: true });
+  const olderScreen = await withoutCloseCodes('a home screen replaced by a newer one', SIZES.tablet);
+  await olderScreen.page.goto(`${srv.url}/home#${joan.homeToken}`);
+  await shows(olderScreen.page, '#status', 'Visits are open');
+  const removed = await withoutCloseCodes('a visitor removed while their page was open');
+  await removed.page.goto(`${srv.url}/visit#${kit.token}`);
+  await shows(removed.page, '#state', 'Joan is available');
+  assert.equal((await asOrganizer(`/api/organize/visitors/${kit.visitor.id}`, joan.organizerToken, 'DELETE')).status, 200);
+  soon(await shows(removed.page, '#title', 'This link no longer works'), removed.name);
+  await shows(removed.page, '#state', 'Ask the family for a new one.');
+  assert.equal(await removed.page.isVisible('#visit'), false);
+  assert.equal(await remembered(removed.page, 'bethere.visit'), null);
+  step('close codes lost: a visitor removed while their page is open is told the link no longer works');
+
+  // The same home screen link opened on a second screen: the first says so,
+  // keeps its link, and does not take the home back.
+  const newerScreen = await withoutCloseCodes('the newer home screen', SIZES.tablet);
+  await newerScreen.page.goto(`${srv.url}/home#${joan.homeToken}`);
+  await shows(newerScreen.page, '#status', 'Visits are open');
+  soon(await shows(olderScreen.page, '#problem-title', 'Open on another screen'), olderScreen.name);
+  await shows(olderScreen.page, '#problem-text', 'Be There was opened on another screen. Reload this page to use it here instead.');
+  assert.equal(await remembered(olderScreen.page, 'bethere.home'), joan.homeToken, 'its link is not forgotten: reloading the page uses it here again');
+  await snapAll(olderScreen.page, '19c-home-open-on-another-screen');
+
+  // A home screen whose link the organizer replaces.
+  const ruth = store.createHome({ personName: 'Ruth', hours: { start: '00:00', end: '00:00' } });
+  const replaced = await withoutCloseCodes('a home screen whose link was replaced', SIZES.tablet);
+  await replaced.page.goto(`${srv.url}/home#${ruth.homeToken}`);
+  await shows(replaced.page, '#status', 'Visits are open');
+  assert.equal((await asOrganizer('/api/organize/home-link', ruth.organizerToken, 'POST')).status, 200);
+  soon(await shows(replaced.page, '#problem-title', 'This link no longer works'), replaced.name);
+  assert.equal(await remembered(replaced.page, 'bethere.home'), null);
+
+  // Ten seconds on, each of them has made the one connection it began with.
+  // (Before the server said "rejected", a page like these made one a second.)
+  await new Promise((resolve) => setTimeout(resolve, 10_000));
+  assert.deepEqual(Object.fromEntries(turnedAway.map((made) => [made.name, made.sockets.length])), {
+    'a visitor page with a made-up link': 1,
+    'a home screen with a made-up link': 1,
+    'an organizer page with a made-up link': 0,
+    'a home screen replaced by a newer one': 1,
+    'a visitor removed while their page was open': 1,
+    'the newer home screen': 1,
+    'a home screen whose link was replaced': 1,
+  });
+  // None of them was ever shown a close code: what they know, they were told.
+  assert.deepEqual([...new Set(turnedAway.flatMap((made) => made.closeCodes))], [1005]);
+  assert.equal(turnedAway.filter((made) => made.closeCodes.length === 1).length, 5, 'the five that were turned away each saw one close, with no code');
+  // The newer home screen still has the home.
+  assert.equal(await newerScreen.page.textContent('#status'), 'Visits are open');
+  assert.equal(await newerScreen.page.isVisible('#problem'), false);
+  assert.equal((await (await asOrganizer('/api/organize', joan.organizerToken, 'GET')).json()).online, true);
+  assert.equal(await olderScreen.page.isVisible('#problem'), true);
+  // Reloading the older screen takes the home back, as its card says.
+  await olderScreen.page.reload();
+  await shows(olderScreen.page, '#status', 'Visits are open');
+  await shows(newerScreen.page, '#problem-title', 'Open on another screen');
+  for (const made of turnedAway) await made.ctx.close();
+  step('close codes lost: a replaced home screen says “Open on another screen” and does not take the home back; a replaced link says so; each refused page made one connection in 10 s');
 
   // ----- Captions -----
   if (!captionsHere) {
