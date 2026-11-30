@@ -306,7 +306,10 @@ test('the visitor and organizer pages ask their own server first, and say so whe
   // The organizer page asks once, and uses that one answer for both: the move, and filling the page.
   const organize = read('js/organize.js');
   assert.match(organize, /const first = token \? look\(\) : null;\n[\s\S]{0,400}await goToNewAddress\('organize', token, async \(\) => \{\n\s+const \{ res, err \} = await first;\n\s+if \(res\) return true;\n\s+return err\.status === 401 \|\| err\.status === 404 \? false : null;\n\s+\}\);/);
-  assert.match(organize, /\n {4}show\(await first\);\n {4}setInterval\(load, 15_000\);\n/);
+  assert.match(organize, /\n {4}show\(await first\);\n {4}if \(!refused\) looking = setInterval\(load, 15_000\);\n/);
+  // A link the server refuses (401) is not asked about again: the look every 15 seconds stops, or never starts.
+  assert.match(organize, /if \(err\.status === 401\) \{\n\s+refused = true;\n\s+clearInterval\(looking\);\n\s+\}\n\s+return;/);
+  assert.equal(organize.match(/setInterval\(/g).length, 1, 'the one look by the clock');
   assert.equal(organize.match(/call\('\/api\/organize'\)/g).length, 1, 'one place asks for the home');
   assert.equal(organize.match(/\blook\(\)/g).length, 2, 'used when the page opens, and by the 15-second look');
   // Setup has no link, and does not ask.

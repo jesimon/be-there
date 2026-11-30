@@ -393,8 +393,16 @@ export function createApp({
   // were opened before this message existed take no notice of it, and still
   // go by the close code where it reaches them. The reason is one of a few
   // fixed words: never a name, and never anything from a link.
+  //
+  // A connection that has been turned away is not listened to again. Closing
+  // takes a moment, and from a device that does not answer the close it can
+  // take half a minute: until then it must not be able to do anything. Not
+  // say yes to a visitor from a home screen whose link was just replaced, and
+  // not come back in by saying hello a second time.
+  const turnedAway = new WeakSet();
   function refuse(ws, code, reason) {
     send(ws, { type: 'rejected', code, reason });
+    turnedAway.add(ws);
     ws.close(code, reason);
   }
 
@@ -591,6 +599,8 @@ export function createApp({
     const helloTimer = setTimeout(() => { if (!who) ws.close(4000, 'no hello'); }, 10_000);
 
     ws.on('message', (raw) => {
+      // Turned away already: whatever it still says is not heard.
+      if (turnedAway.has(ws)) return;
       let msg;
       try { msg = JSON.parse(raw.toString()); } catch { return; }
       if (!msg || typeof msg !== 'object') return;

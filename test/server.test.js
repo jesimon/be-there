@@ -254,11 +254,14 @@ test('a newer home screen replaces the old one, and bad links are refused', asyn
 // message, { type: 'rejected', code, reason }, sent just before the close.
 
 // Everything a connection hears from now on, in order, ending with its close.
+// (A connection that is not closed within a few seconds was not turned away:
+// that is a failure, not something to wait for.)
 function heard(c) {
   const log = [];
   c.ws.on('message', (raw) => log.push(JSON.parse(raw.toString())));
-  return new Promise((resolve) => {
-    c.ws.on('close', (code, reason) => { log.push({ closed: code, reason: reason.toString() }); resolve(log); });
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('timed out waiting for the connection to be closed')), 3000);
+    c.ws.on('close', (code, reason) => { clearTimeout(timer); log.push({ closed: code, reason: reason.toString() }); resolve(log); });
   });
 }
 // The last thing said before the close is the refusal: the same number and
@@ -408,10 +411,78 @@ test('refused: a home that is gone by the time the next message comes (4002)', a
   assertRefused(sarahLog, 4002, 'home deleted', 'the visitor');
 });
 
+// A device need not answer the server's close, and until it does (or half a
+// minute has gone by) its connection is still there. These tests hold a
+// connection in that state: the device stops reading, so it never sees that
+// it was turned away, and goes on talking. When it reads again it answers the
+// close; by then the server has heard everything it said before that.
+const stopsReading = (c) => c.ws._socket.pause();
+async function readsAgain(c) {
+  c.ws._socket.resume();
+  let timer;
+  const tooLong = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error('timed out waiting for the connection to be closed')), 3000); });
+  try { return await Promise.race([c.closed, tooLong]); } finally { clearTimeout(timer); }
+}
+
+test('refused: a home screen whose link was replaced can do nothing more, even before its connection has closed', async (t) => {
+  const w = await world(t);
+  const h = await w.household(['Sarah']);
+  const tom = w.store.addVisitor(h.home, { name: 'Tom' });
+  stopsReading(h.homeScreen);
+  assert.equal((await w.req('/api/organize/home-link', { token: h.organizerToken, method: 'POST' })).status, 200);
+  // The old screen has not heard, and carries on as the home screen: it says
+  // yes to Tom, lets Sarah come straight in, and pauses visits.
+  h.homeScreen.send({ type: 'approve', visitorId: tom.visitor.id, approved: true });
+  h.homeScreen.send({ type: 'mode', visitorId: h.sarahId, mode: 'dropin' });
+  h.homeScreen.send({ type: 'pause', paused: true });
+  assert.equal(await readsAgain(h.homeScreen), 4001);
+  const home = w.store.getHome(h.home.id);
+  assert.equal(home.visitors.find((v) => v.id === tom.visitor.id).approved, false, 'Tom was not approved');
+  assert.equal(home.visitors.find((v) => v.id === h.sarahId).mode, 'knock', 'Sarah still knocks first');
+  assert.equal(home.paused, false, 'visits were not paused');
+  assert.deepEqual(h.homeScreen.seen.filter((m) => m.type === 'rejected'), [{ type: 'rejected', code: 4001, reason: 'link replaced' }]);
+});
+
+test('refused: a connection that was turned away cannot come back in by saying hello again', async (t) => {
+  const w = await world(t);
+  const h = await w.household(['Sarah']);
+  // One connection says hello with a link that does not work and, without
+  // waiting to hear, says hello again with the real home screen link, and
+  // then pauses visits. All three arrive together.
+  const ws = new WebSocket(w.server.url.replace('http', 'ws') + '/ws');
+  const heardHere = [];
+  ws.on('message', (raw) => heardHere.push(JSON.parse(raw.toString())));
+  const closed = new Promise((resolve) => ws.on('close', (code) => resolve(code)));
+  await new Promise((resolve) => ws.on('open', resolve));
+  ws._socket.cork();
+  ws.send(JSON.stringify({ type: 'hello', role: 'home', token: 'your-code' }));
+  ws.send(JSON.stringify({ type: 'hello', role: 'home', token: h.homeToken }));
+  ws.send(JSON.stringify({ type: 'pause', paused: true }));
+  ws._socket.uncork();
+  assert.equal(await closed, 4001);
+  assert.deepEqual(heardHere, [{ type: 'rejected', code: 4001, reason: 'bad link' }], 'it is told once that it was turned away, and nothing about the home');
+  // The real home screen was not replaced by it, and nothing it said was done.
+  await settledPair(h.homeScreen, h.sarah);
+  assert.ok(!h.homeScreen.seen.some((m) => m.type === 'rejected'));
+  assert.equal(h.homeScreen.ws.readyState, WebSocket.OPEN);
+  assert.equal(h.sarah.seen.filter((m) => m.type === 'status' && m.view.status === 'paused').length, 1, 'visits were paused once: by the real home screen, just now');
+  // A removed visitor's phone that goes on talking is not heard either.
+  stopsReading(h.sarah);
+  assert.equal((await w.req(`/api/organize/visitors/${h.sarahId}`, { token: h.organizerToken, method: 'DELETE' })).status, 200);
+  h.sarah.send({ type: 'knock' });
+  assert.equal(await readsAgain(h.sarah), 4003);
+  assert.deepEqual(h.sarah.seen.filter((m) => m.type === 'rejected'), [{ type: 'rejected', code: 4003, reason: 'removed' }], 'told once');
+  await h.homeScreen.next('state', (m) => m.home.visitors.length === 0);
+  assert.ok(!h.homeScreen.seen.some((m) => m.type === 'knock'), 'and their knock went nowhere');
+});
+
 test('refused: every place the server turns a connection away goes through the one helper', () => {
   const source = fs.readFileSync(fileURLToPath(new URL('../server.js', import.meta.url)), 'utf8');
-  // A close with 4001 to 4004 is written once, inside the helper, which sends the message first.
-  assert.match(source, /function refuse\(ws, code, reason\) \{\n\s+send\(ws, \{ type: 'rejected', code, reason \}\);\n\s+ws\.close\(code, reason\);\n\s+\}/);
+  // A close with 4001 to 4004 is written once, inside the helper, which sends
+  // the message first and stops listening to the connection.
+  assert.match(source, /function refuse\(ws, code, reason\) \{\n\s+send\(ws, \{ type: 'rejected', code, reason \}\);\n\s+turnedAway\.add\(ws\);\n\s+ws\.close\(code, reason\);\n\s+\}/);
+  // Nothing a connection says is looked at before that is checked.
+  assert.match(source, /ws\.on\('message', \(raw\) => \{\n\s+\/\/[^\n]*\n\s+if \(turnedAway\.has\(ws\)\) return;\n/);
   assert.doesNotMatch(source, /\.close\(400[1-9]/, 'no close with a refusal code outside the helper');
   const uses = source.match(/refuse\([^)]*\)/g).filter((use) => !use.startsWith('refuse(ws, code'));
   assert.deepEqual(uses.map((use) => use.replace(/^refuse\((l\.homeSocket|ws), /, '').replace(/\)$/, '')).sort(), [

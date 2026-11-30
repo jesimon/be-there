@@ -158,11 +158,22 @@ function render(online, relay) {
 // { err } with the server's own words (a link that does not work is a 401).
 const look = () => call('/api/organize').then((res) => ({ res }), (err) => ({ err }));
 
+// The look at the server every 15 seconds, for as long as it accepts this link.
+let looking = null;
+let refused = false;
+
 function show({ res, err }) {
   if (err) {
     $('#title').textContent = 'Be There';
     $('#error').textContent = err.message;
     $('#content').hidden = true;
+    // The server has refused this link (it was replaced, or the home was
+    // deleted). It will not take it again, so the page stops asking. Any
+    // other trouble may pass: the next look will tell.
+    if (err.status === 401) {
+      refused = true;
+      clearInterval(looking);
+    }
     return;
   }
   home = res.home;
@@ -265,7 +276,7 @@ async function start() {
   if (!token) $('#error').textContent = 'This page needs your organizer link.';
   else {
     show(await first);
-    setInterval(load, 15_000);
+    if (!refused) looking = setInterval(load, 15_000);
   }
 }
 start();

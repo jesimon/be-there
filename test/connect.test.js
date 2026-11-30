@@ -396,6 +396,34 @@ test('close() ends it for good: nothing is tried again, and nothing more is sent
   await q.clock.advance(60_000);
   assert.equal(q.sockets.length, 1);
   assert.equal(q.clock.waiting, 0);
+  // Closed by the page, and the server's refusal arrives all the same, as a
+  // message or as a close code: the page had finished with it, and is not told.
+  for (const turnAway of [(s) => s.says({ type: 'rejected', code: 4003, reason: 'removed' }), (s) => s.drops(4003, 'removed')]) {
+    const r = page();
+    r.socket.opens();
+    r.link.close();
+    turnAway(r.socket);
+    r.socket.drops(1005);
+    await r.clock.advance(60_000);
+    assert.deepEqual(r.seen.rejected, [], 'not told of a refusal after it closed the connection itself');
+    assert.equal(r.sockets.length, 1);
+  }
+});
+
+test('what each page does when it is turned away: the words, and whether its link is forgotten', () => {
+  const read = (file) => fs.readFileSync(new URL(`../public/js/${file}`, import.meta.url), 'utf8');
+  // The home screen keeps its link when it was only opened on another screen
+  // (4004), so that reloading it takes the home back. Any other refusal
+  // means the link is dead: it is forgotten, and the card says so.
+  const home = read('home.js');
+  assert.match(home, /\n {4}onRejected: \(code\) => \{\n {6}if \(code !== 4004\) forgetToken\('home'\);\n {6}endLocal\(\);\n {6}if \(code === 4004\) showProblem\('Open on another screen', 'Be There was opened on another screen\. Reload this page to use it here instead\.'\);\n {6}else showProblem\('This link no longer works', 'Ask your family for the new home screen link\.'\);\n {4}\},\n/);
+  assert.equal(home.match(/forgetToken\(/g).length, 1, 'the home screen forgets its link in that one place');
+  assert.equal(home.match(/onRejected/g).length, 1);
+  // The visitor's page always forgets a refused link, and says so.
+  const visit = read('visit.js');
+  assert.match(visit, /function refused\(\) \{\n {2}forgetToken\('visit'\);\n {2}endLocal\(\);\n {2}\$\('#title'\)\.textContent = 'This link no longer works';\n {2}\$\('#state'\)\.textContent = 'Ask the family for a new one\.';\n/);
+  assert.match(visit, /\n {4}onRejected: refused,\n/);
+  assert.equal(visit.match(/forgetToken\(/g).length, 1);
 });
 
 test('a page asks the server for its settings once, when it opens: never as a visit begins', async () => {

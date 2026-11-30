@@ -981,7 +981,11 @@ try {
   // The organizer page has no live connection of its own: it learns the same
   // from its first question, and is not left on "Loading…" either.
   const madeUpOrganizer = await withoutCloseCodes('an organizer page with a made-up link');
+  // Each time it asks its server for the home.
+  const organizerAsked = [];
+  madeUpOrganizer.page.on('request', (request) => { if (new URL(request.url()).pathname === '/api/organize') organizerAsked.push(Date.now()); });
   began = Date.now();
+  const organizerOpenedAt = began;
   await madeUpOrganizer.page.goto(`${srv.url}/organize#your-code`);
   await shows(madeUpOrganizer.page, '#error', 'This organizer link does not work. Ask for a new one.');
   await shows(madeUpOrganizer.page, '#title', 'Be There');
@@ -1049,8 +1053,13 @@ try {
   await olderScreen.page.reload();
   await shows(olderScreen.page, '#status', 'Visits are open');
   await shows(newerScreen.page, '#problem-title', 'Open on another screen');
+  // The organizer page looks at its server every 15 seconds. With a link the
+  // server has refused it asked once, and does not ask again.
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, 16_500 - (Date.now() - organizerOpenedAt))));
+  assert.equal(organizerAsked.length, 1, 'a refused organizer link is asked about once');
+  assert.equal(await madeUpOrganizer.page.textContent('#error'), 'This organizer link does not work. Ask for a new one.');
   for (const made of turnedAway) await made.ctx.close();
-  step('close codes lost: a replaced home screen says “Open on another screen” and does not take the home back; a replaced link says so; each refused page made one connection in 10 s');
+  step('close codes lost: a replaced home screen says “Open on another screen” and does not take the home back; a replaced link says so; each refused page made one connection in 10 s, and the organizer page asked once');
 
   // ----- Captions -----
   if (!captionsHere) {

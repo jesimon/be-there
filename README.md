@@ -70,9 +70,11 @@ A page whose link the server refuses says so, and stops asking:
 - a visitor's page says “This link no longer works” and “Ask the family for a new one.” (the link was made up or mistyped, the visitor was removed, or the home was deleted);
 - a home screen shows the same words on a card (its link was replaced by a new home screen link, or the home was deleted);
 - a home screen whose link is opened on a second screen says “Open on another screen” on the first one. The second screen is now the home screen; reloading the first takes it back;
-- the organizer page says “This organizer link does not work. Ask for a new one.”
+- the organizer page says “This organizer link does not work. Ask for a new one.” (It has no live connection: it learns this from the answer to its own question, and does not ask again.)
 
 The server tells the page in a message, `rejected`, just before it closes the connection, and also closes it with a number that means the same (4001 to 4004). It says it both ways because the host's network (Render) does not pass that number on: the browser is told only that the connection closed. Before the message existed, a page there could not tell “refused” from “the connection dropped”. It showed “Loading…” for ever and knocked again every second, and two screens opened on one home screen link would have taken the home from each other, back and forth, ending each other's visits.
+
+From the moment the server turns a connection away it takes nothing more from it, though the connection may take a moment to close (or, from a device that does not answer, up to half a minute). A home screen whose link has just been replaced cannot say yes to a visitor, or pause visits, in that time.
 
 A page forgets a link that no longer works. The home screen that was opened elsewhere keeps its link, so that reloading it works.
 
